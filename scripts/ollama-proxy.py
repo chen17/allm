@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""
+Dual-protocol Ollama + OpenAI reverse proxy for llama-server.
+Listens on 0.0.0.0:11434 and forwards/translates to llama-server on 127.0.0.1:11435.
+"""
+import datetime
+import http.client
+import json
+import os
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+BACKEND_HOST = os.environ.get("LLAMA_BACKEND_HOST", "127.0.0.1")
+BACKEND_PORT = int(os.environ.get("LLAMA_BACKEND_PORT", "11435"))
+LISTEN_HOST = os.environ.get("PROXY_HOST", "0.0.0.0")
+LISTEN_PORT = int(os.environ.get("PROXY_PORT", "11434"))
+MODELS_DIR = os.environ.get("MODELS_DIR", os.path.expanduser("~/llama-rpc/models"))
+
+# Map Ollama-style names (including :latest / namespace) -> llama-server model IDs
+MODEL_ALIASES = {
+    "qwen4-35b-tw-dpo-v2": "qwen4-35b-tw-dpo-v2",
+    "qwen4-35b-tw-dpo-v2:latest": "qwen4-35b-tw-dpo-v2",
+    "seventeenus/qwen4-35b-tw-dpo-v2": "qwen4-35b-tw-dpo-v2",
+    "seventeenus/qwen4-35b-tw-dpo-v2:latest": "qwen4-35b-tw-dpo-v2",
+    "qwen4b-tw-dpo-v2": "qwen4b-tw-dpo-v2-q8_0",
+    "qwen4b-tw-dpo-v2:latest": "qwen4b-tw-dpo-v2-q8_0",
+    "seventeenus/qwen4b-tw-dpo-v2": "qwen4b-tw-dpo-v2-q8_0",
+    "seventeenus/qwen4b-tw-dpo-v2:latest": "qwen4b-tw-dpo-v2-q8_0",
+    "qwen4b-tw-dpo-v2-q8_0": "qwen4b-tw-dpo-v2-q8_0",
+    "qwen4b-tw-dpo-v2-q8_0:latest": "qwen4b-tw-dpo-v2-q8_0",
+    "qwen4b-tw-dpo-v2:q4_k_m": "qwen4b-tw-dpo-v2-q4_k_m",
+    "seventeenus/qwen4b-tw-dpo-v2:q4_k_m": "qwen4b-tw-dpo-v2-q4_k_m",
+    "qwen4b-tw-dpo-v2-q4_k_m": "qwen4b-tw-dpo-v2-q4_k_m",
+    "qwen4b-tw-dpo-v2-q4_k_m:latest": "qwen4b-tw-dpo-v2-q4_k_m",
+}
+
+OLLAMA_CATALOG = [
+    ("qwen4-35b-tw-dpo-v2:latest", "qwen4-35b-tw-dpo-v2", "35B", "Q4_K_M/Q8_0", "qwen4exp"),
+    ("seventeenus/qwen4-35b-tw-dpo-v2:latest", "qwen4-35b-tw-dpo-v2", "35B", "Q4_K_M/Q8_0", "qwen4exp"),
+    ("qwen4b-tw-dpo-v2:latest", "qwen4b-tw-dpo-v2-q8_0", "4B", "Q8_0", "qwen35"),
+    ("seventeenus/qwen4b-tw-dpo-v2:latest", "qwen4b-tw-dpo-v2-q8_0", "4B", "Q8_0", "qwen35"),
+    ("qwen4b-tw-dpo-v2:q4_k_m", "qwen4b-tw-dpo-v2-q4_k_m", "4B", "Q4_K_M", "qwen35"),
+    ("seventeenus/qwen4b-tw-dpo-v2:q4_k_m", "qwen4b-tw-dpo-v2-q4_k_m", "4B", "Q4_K_M", "qwen35"),
+]
+
+
+def utc_now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def resolve_model(name):
+    if not name:
+        return "qwen4-35b-tw-dpo-v2"
+    if name in MODEL_ALIASES:
+        return MODEL_ALIASES[name]
+    stripped = name.split("/")[-1]
+    if stripped in MODEL_ALIASES:
+        return MODEL_ALIASES[stripped]
+    base = stripped.split(":")[0]
+    if base in MODEL_ALIASES:
+        return MODEL_ALIASES[base]
+    return name
+
+
+def model_file_size(backend_id):
+    p = os.path.join(MODELS_DIR, f"{backend_id}.gguf")
+    try:
+        return os.path.getsize(os.path.realpath(p))
+    except OSError:
+        return 0
+
+
+def map_ollama_options(opts, payload):
+    if not isinstance(opts, dict):
+        return
+    mapping = {
+        "temperature": "temperature",
+        "top_p": "top_p",
+        "top_k": "top_k",
+        "num_predict": "max_tokens",
+        "repeat_penalty": "repeat_penalty",
+        "presence_penalty": "presence_penalty",
+        "frequency_penalty": "frequency_penalty",
+        "seed": "seed",
+        "stop": "stop",
+        "min_p": "min_p",
+    }
+    for k, dst in mapping.items():
+        if k in opts and opts[k] is not None:
+            if k == "num_predict" and opts[k] == -1:
+                continue
+            payload[dst] = opts[k]
+
+
+def backend_request(method, path, body=None, headers=None, timeout=600):
+    conn = http.client.HTTPConnection(BACKEND_HOST, BACKEND_PORT, timeout=timeout)
+    hdrs = headers or {}
+    if body is not None and "Content-Type" not in hdrs:
+        hdrs["Content-Type"] = "application/json"
+    conn.request(method, path, body=body, headers=hdrs)
+    resp = conn.getresponse()
+    return conn, resp
+
+
+class OllamaProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write(f"[proxy] {self.address_string()} - {fmt % args}\n")
+        sys.stderr.flush()
+
+    def _send_cors_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, HEAD")
+        self.send_header("Access-Control-Allow-Headers", "*")
+
+    def _send_json(self, code, obj):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return b""
+        return self.rfile.read(length)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._send_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self):
+        self._proxy_passthrough()
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        if path == "/api/version":
+            return self._send_json(200, {"version": "0.14.0-llama-rpc"})
+        if path == "/api/tags":
+            return self._handle_api_tags()
+        if path == "/api/ps":
+            return self._handle_api_ps()
+        return self._proxy_passthrough()
+
+    def do_POST(self):
+        path = urlsplit(self.path).path
+        if path == "/api/show":
+            return self._handle_api_show()
+        if path == "/api/chat":
+            return self._handle_api_chat()
+        if path == "/api/generate":
+            return self._handle_api_generate()
+        if path in ("/api/embed", "/api/embeddings"):
+            return self._handle_api_embed()
+        return self._proxy_passthrough()
+
+    def do_DELETE(self):
+        return self._proxy_passthrough()
+
+    def _get_backend_models(self):
+        try:
+            conn, resp = backend_request("GET", "/v1/models", timeout=10)
+            data = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            return data.get("data", [])
+        except Exception:
+            return []
+
+    def _handle_api_tags(self):
+        backend_models = {m["id"]: m for m in self._get_backend_models()}
+        models = []
+        seen = set()
+        now = utc_now_iso()
+        for ollama_name, backend_id, param_sz, quant, family in OLLAMA_CATALOG:
+            if backend_id in backend_models:
+                seen.add(backend_id)
+                models.append({
+                    "name": ollama_name,
+                    "model": ollama_name,
+                    "modified_at": now,
+                    "size": model_file_size(backend_id),
+                    "digest": f"llama-rpc-{backend_id}",
+                    "details": {
+                        "parent_model": "",
+                        "format": "gguf",
+                        "family": family,
+                        "families": [family],
+                        "parameter_size": param_sz,
+                        "quantization_level": quant,
+                    },
+                })
+        for bid in backend_models:
+            if bid not in seen:
+                models.append({
+                    "name": f"{bid}:latest",
+                    "model": f"{bid}:latest",
+                    "modified_at": now,
+                    "size": model_file_size(bid),
+                    "digest": f"llama-rpc-{bid}",
+                    "details": {"format": "gguf", "family": "llama", "families": ["llama"], "parameter_size": "unknown", "quantization_level": "unknown"},
+                })
+        self._send_json(200, {"models": models})
+
+    def _handle_api_ps(self):
+        running = []
+        exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        for m in self._get_backend_models():
+            if m.get("status", {}).get("value") == "loaded":
+                bid = m["id"]
+                sz = model_file_size(bid)
+                running.append({
+                    "name": f"{bid}:latest",
+                    "model": f"{bid}:latest",
+                    "size": sz,
+                    "digest": f"llama-rpc-{bid}",
+                    "details": {"format": "gguf", "family": "qwen", "families": ["qwen"]},
+                    "expires_at": exp,
+                    "size_vram": sz,
+                })
+        self._send_json(200, {"models": running})
+
+    def _handle_api_show(self):
+        body = self._read_body()
+        req = json.loads(body.decode("utf-8")) if body else {}
+        name = req.get("model") or req.get("name") or "qwen4-35b-tw-dpo-v2:latest"
+        bid = resolve_model(name)
+        meta = next((c for c in OLLAMA_CATALOG if c[1] == bid), (name, bid, "unknown", "unknown", "qwen"))
+        self._send_json(200, {
+            "modelfile": f"FROM {bid}.gguf\n",
+            "parameters": "num_ctx 8192\n",
+            "template": "{{ .Prompt }}",
+            "details": {
+                "parent_model": "",
+                "format": "gguf",
+                "family": meta[4],
+                "families": [meta[4]],
+                "parameter_size": meta[2],
+                "quantization_level": meta[3],
+            },
+            "model_info": {
+                "general.architecture": meta[4],
+                f"{meta[4]}.context_length": 8192,
+            },
+            "capabilities": ["completion", "tools", "thinking"],
+        })
+
+    def _handle_api_chat(self):
+        body = self._read_body()
+        req = json.loads(body.decode("utf-8")) if body else {}
+        orig_model = req.get("model", "qwen4-35b-tw-dpo-v2:latest")
+        backend_model = resolve_model(orig_model)
+        stream = req.get("stream", True)
+        messages = req.get("messages", [])
+
+        oai_req = {
+            "model": backend_model,
+            "messages": messages,
+            "stream": bool(stream),
+        }
+        if req.get("tools"):
+            oai_req["tools"] = req["tools"]
+        if "think" in req and req["think"] is not None:
+            oai_req["chat_template_kwargs"] = {"enable_thinking": bool(req["think"])}
+        if req.get("format") == "json":
+            oai_req["response_format"] = {"type": "json_object"}
+        elif isinstance(req.get("format"), dict):
+            oai_req["response_format"] = {"type": "json_schema", "json_schema": {"name": "schema", "schema": req["format"]}}
+        map_ollama_options(req.get("options"), oai_req)
+
+        self._stream_or_json_chat(orig_model, oai_req, is_generate=False)
+
+    def _handle_api_generate(self):
+        body = self._read_body()
+        req = json.loads(body.decode("utf-8")) if body else {}
+        orig_model = req.get("model", "qwen4-35b-tw-dpo-v2:latest")
+        backend_model = resolve_model(orig_model)
+        stream = req.get("stream", True)
+        messages = []
+        if req.get("system"):
+            messages.append({"role": "system", "content": req["system"]})
+        messages.append({"role": "user", "content": req.get("prompt", "")})
+
+        oai_req = {
+            "model": backend_model,
+            "messages": messages,
+            "stream": bool(stream),
+        }
+        if req.get("format") == "json":
+            oai_req["response_format"] = {"type": "json_object"}
+        map_ollama_options(req.get("options"), oai_req)
+
+        self._stream_or_json_chat(orig_model, oai_req, is_generate=True)
+
+    def _stream_or_json_chat(self, orig_model, oai_req, is_generate=False):
+        t0 = time.monotonic()
+        stream = oai_req["stream"]
+        try:
+            conn, resp = backend_request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(oai_req).encode("utf-8"),
+                timeout=600,
+            )
+        except Exception as e:
+            return self._send_json(502, {"error": f"Backend error: {e}"})
+
+        if resp.status != 200:
+            err_body = resp.read().decode("utf-8", "replace")
+            conn.close()
+            return self._send_json(resp.status, {"error": err_body})
+
+        if not stream:
+            raw = resp.read().decode("utf-8", "replace")
+            conn.close()
+            d = json.loads(raw)
+            choice = (d.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            content = msg.get("content") or ""
+            thinking = msg.get("reasoning_content") or ""
+            usage = d.get("usage") or {}
+            timings = d.get("timings") or {}
+            total_ns = int((time.monotonic() - t0) * 1e9)
+            out = {
+                "model": orig_model,
+                "created_at": utc_now_iso(),
+                "done": True,
+                "done_reason": choice.get("finish_reason") or "stop",
+                "total_duration": total_ns,
+                "prompt_eval_count": usage.get("prompt_tokens", 0),
+                "prompt_eval_duration": int((timings.get("prompt_ms") or 0) * 1e6),
+                "eval_count": usage.get("completion_tokens", 0),
+                "eval_duration": int((timings.get("predicted_ms") or 0) * 1e6),
+            }
+            if is_generate:
+                out["response"] = content
+                if thinking:
+                    out["thinking"] = thinking
+            else:
+                out_msg = {"role": "assistant", "content": content}
+                if thinking:
+                    out_msg["thinking"] = thinking
+                if msg.get("tool_calls"):
+                    out_msg["tool_calls"] = msg["tool_calls"]
+                out["message"] = out_msg
+            return self._send_json(200, out)
+
+        # Streaming NDJSON (Ollama format)
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        def write_ndjson(obj):
+            line = (json.dumps(obj) + "\n").encode("utf-8")
+            self.wfile.write(f"{len(line):x}\r\n".encode("ascii") + line + b"\r\n")
+            self.wfile.flush()
+
+        prompt_tokens = 0
+        completion_tokens = 0
+        finish_reason = "stop"
+        try:
+            while True:
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("usage"):
+                    prompt_tokens = ev["usage"].get("prompt_tokens", prompt_tokens)
+                    completion_tokens = ev["usage"].get("completion_tokens", completion_tokens)
+                choices = ev.get("choices") or []
+                if not choices:
+                    continue
+                ch = choices[0]
+                if ch.get("finish_reason"):
+                    finish_reason = ch["finish_reason"]
+                delta = ch.get("delta") or {}
+                content = delta.get("content") or ""
+                thinking = delta.get("reasoning_content") or ""
+                if content or thinking:
+                    if is_generate:
+                        chunk = {"model": orig_model, "created_at": utc_now_iso(), "response": content, "done": False}
+                        if thinking:
+                            chunk["thinking"] = thinking
+                    else:
+                        msg_obj = {"role": "assistant", "content": content}
+                        if thinking:
+                            msg_obj["thinking"] = thinking
+                        chunk = {"model": orig_model, "created_at": utc_now_iso(), "message": msg_obj, "done": False}
+                    write_ndjson(chunk)
+
+            total_ns = int((time.monotonic() - t0) * 1e9)
+            final = {
+                "model": orig_model,
+                "created_at": utc_now_iso(),
+                "done": True,
+                "done_reason": finish_reason,
+                "total_duration": total_ns,
+                "prompt_eval_count": prompt_tokens,
+                "eval_count": completion_tokens,
+            }
+            if is_generate:
+                final["response"] = ""
+            else:
+                final["message"] = {"role": "assistant", "content": ""}
+            write_ndjson(final)
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            conn.close()
+
+    def _handle_api_embed(self):
+        body = self._read_body()
+        req = json.loads(body.decode("utf-8")) if body else {}
+        orig_model = req.get("model", "qwen4b-tw-dpo-v2-q4_k_m")
+        inp = req.get("input", req.get("prompt", ""))
+        oai_req = {"model": resolve_model(orig_model), "input": inp}
+        conn, resp = backend_request("POST", "/v1/embeddings", body=json.dumps(oai_req).encode("utf-8"))
+        raw = resp.read().decode("utf-8", "replace")
+        conn.close()
+        if resp.status != 200:
+            return self._send_json(resp.status, {"error": raw})
+        d = json.loads(raw)
+        embs = [item["embedding"] for item in d.get("data", [])]
+        self._send_json(200, {"model": orig_model, "embeddings": embs, "embedding": embs[0] if embs else []})
+
+    def _proxy_passthrough(self):
+        body = self._read_body() if self.command in ("POST", "PUT", "PATCH") else None
+        # Rewrite Ollama-style model aliases on OpenAI endpoints too
+        if body and self.path.startswith("/v1/") and "json" in (self.headers.get("Content-Type") or ""):
+            try:
+                j = json.loads(body.decode("utf-8"))
+                if isinstance(j, dict) and "model" in j:
+                    j["model"] = resolve_model(j["model"])
+                    body = json.dumps(j).encode("utf-8")
+            except Exception:
+                pass
+
+        fwd_headers = {}
+        for k, v in self.headers.items():
+            lk = k.lower()
+            if lk in ("host", "connection", "content-length"):
+                continue
+            fwd_headers[k] = v
+        if body is not None:
+            fwd_headers["Content-Length"] = str(len(body))
+
+        try:
+            conn, resp = backend_request(self.command, self.path, body=body, headers=fwd_headers, timeout=600)
+        except Exception as e:
+            return self._send_json(502, {"error": f"Backend unreachable: {e}"})
+
+        self.send_response(resp.status, resp.reason)
+        is_chunked = False
+        has_cors = False
+        for k, v in resp.getheaders():
+            lk = k.lower()
+            if lk in ("connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "upgrade"):
+                continue
+            if lk == "transfer-encoding" and "chunked" in v.lower():
+                is_chunked = True
+            if lk == "access-control-allow-origin":
+                has_cors = True
+            self.send_header(k, v)
+        if not has_cors:
+            self._send_cors_headers()
+        self.end_headers()
+
+        try:
+            while True:
+                chunk = resp.read(8192)
+                if not chunk:
+                    break
+                if is_chunked:
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                else:
+                    self.wfile.write(chunk)
+                self.wfile.flush()
+            if is_chunked:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            conn.close()
+
+
+if __name__ == "__main__":
+    srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), OllamaProxyHandler)
+    sys.stderr.write(f"[proxy] Listening on http://{LISTEN_HOST}:{LISTEN_PORT} -> http://{BACKEND_HOST}:{BACKEND_PORT}\n")
+    sys.stderr.flush()
+    srv.serve_forever()

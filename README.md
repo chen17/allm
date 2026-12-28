@@ -1,0 +1,127 @@
+# allm — Android Phone Cluster for Local LLM Inference
+
+Turn USB-connected Android flagship phones (Snapdragon 8 Elite / SM8750, 16 GB RAM each, **no root required**) into a distributed memory & compute pool for a Linux host running `llama.cpp` (`llama-server`), exposed over LAN as a drop-in **Ollama + OpenAI + Web UI** endpoint on port `11434`.
+
+## Architecture
+
+```text
+  LAN Clients (Page Assist / Open WebUI / Ollama SDK / OpenAI SDK / Browser)
+                            │
+                            ▼
+                http://<HOST_IP>:11434
+          ┌────────────────────────────────────┐
+          │  ollama-proxy.py (0.0.0.0:11434)   │  Dual Ollama (/api/*) + OpenAI (/v1/*) + Web UI
+          └─────────────────┬──────────────────┘
+                            │ 127.0.0.1:11435
+          ┌─────────────────▼──────────────────┐
+          │  llama-server (router + presets)   │  --models-preset, --fit on, -fa on, reasoning=off
+          └───┬──────────────┬──────────────┬──┘
+              │ USB 3.0      │ USB 3.0      │ USB 3.0
+              │ RNDIS TCP    │ RNDIS TCP    │ RNDIS TCP
+              ▼              ▼              ▼
+       ┌────────────┐ ┌────────────┐ ┌────────────┐
+       │  Phone-A   │ │  Phone-B   │ │  Phone-C   │  ggml-rpc-server
+       │ SM-F9680   │ │ SM-F9680   │ │ SM-F968B   │  -d CPU -t 6 -c (or Vulkan0)
+       │ SM8750 16G │ │ SM8750 16G │ │ SM8750 16G │  ~11.5 GB usable each (~34 GB total)
+       └────────────┘ └────────────┘ └────────────┘
+```
+
+## Hardware Profile (3× SM8750 Cluster)
+
+- **Host (`amd`)**: AMD Ryzen 5 8600G, 59 GiB DDR5 RAM, Ubuntu 26.04 LTS, Quad-Renesas `uPD720202` PCIe USB 3.0 card + AMD 600-series USB 3.2 controller.
+- **Nodes (3× Samsung SM-F9680 / SM-F968B)**: Qualcomm Snapdragon 8 Elite for Galaxy (`SM8750`: 2× 4.47 GHz Oryon Prime + 6× 3.53 GHz Oryon Performance, Adreno 830 GPU, 16 GB LPDDR5X, Android 16/17 retail `user/release-keys`, locked bootloader, non-rooted).
+- **Combined usable cluster RAM/VRAM**: **~34 GB** (~11.3–12.3 GB free per phone after reversible non-root debloat).
+- **NVIDIA GPU equivalence**: Roughly **RTX 5090 (32 GB) – A100 (40 GB)** memory capacity at **Jetson Orin Nano** inference throughput (`6–16 tok/s`) and **~15–25 W** total phone cluster power.
+
+---
+
+## Speed Progression Summary
+
+All measurements collected end-to-end against `llama-server` (`b13743`) across the cluster:
+
+### 1. Backend & Transport Evolution
+
+| Model | Stage / Configuration | Prompt Eval (`pp`) | Generation (`tg`) | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| **`qwen4-35b-tw-dpo-v2`** (33 GB MoE, 3B active) | 2 phones, `adb forward`, Vulkan (`FIT_TARGET=9500`, 37/41 GPU) | `0.87 tok/s` | `1.19 tok/s` | 4 MoE layers overflowed to host CPU |
+| **`qwen4-35b-tw-dpo-v2`** | 2 phones, `adb forward`, Vulkan + debloat (`FIT_TARGET=8200`, 41/41 GPU) | `1.17 tok/s` | `3.12 tok/s` | 100% phone offload (**2.6×** gen) |
+| **`qwen4-35b-tw-dpo-v2`** | 2 phones, **USB RNDIS TCP**, Vulkan | `2.48 tok/s` | `5.28 tok/s` | Eliminated `adb` userspace hop |
+| **`qwen4-35b-tw-dpo-v2`** | 3 phones, USB RNDIS, Vulkan (`32K ctx`) | `2.18 tok/s` | `4.55–6.31 tok/s` | 32K ctx, ~7.5 GB/phone |
+| **`qwen4-35b-tw-dpo-v2`** | 3 phones, USB RNDIS, **Oryon CPU `-t 6` + `-fa on`** (`32K ctx`) | **`10.78–35.02 tok/s`** | **`5.84–7.28 tok/s`** | **12–16×** prefill, **5–6×** gen vs initial |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** (2.7 GB Dense) | 2 phones, `adb forward`, Vulkan | `2.33 tok/s` | `3.44 tok/s` | Cross-phone split overhead |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** | 2 phones, USB RNDIS, Vulkan | `3.61 tok/s` | `3.88 tok/s` | |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 phone pinned (`RPC0`)**, USB RNDIS, **Oryon CPU `-t 6`** | **`21.57–54.92 tok/s`** | **`15.86 tok/s`** | **4.6×** gen (faster than host 8600G CPU!) |
+
+### 2. Think ON vs. No-Think (`reasoning = off`) Comparison
+
+Measured warm via streaming `/v1/chat/completions` (`temperature=0`, `max_tokens=256`, identical Traditional Chinese 2-sentence prompt):
+
+| Model | Mode | TTFT (First Visible Answer) | Total Wall Time | Hidden Think Chars | Completion Tokens | Speed (`pp` / `tg`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-35b-tw-dpo-v2`** (3 phones) | Think ON | `29.53 s` | `45.19 s` | `628` | `246` | `9.51` / `5.84 tok/s` |
+| **`qwen4-35b-tw-dpo-v2`** (3 phones) | **No-Think** | **`8.18 s` (3.61× faster)** | `45.95 s`* | **`0`** | `256`* | `15.38` / `5.94 tok/s` |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** (1 phone) | Think ON | `9.70 s` | `12.42 s` | `182` | `157` | `3.02` / `13.60 tok/s` |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** (1 phone) | **No-Think** | **`4.05 s` (2.40× faster)** | **`5.82 s` (2.13× faster)** | **`0`** | `52` | `4.32` / `11.48 tok/s` |
+
+*\*Note: For 35B No-Think, the model emitted a detailed multi-paragraph response up to the `max_tokens=256` cap rather than stopping after 2 sentences, while visible output started **3.61× sooner** (`8.18 s` vs `29.53 s`).*
+
+---
+
+## Quick Start
+
+### 1. Prepare Host & Phone Binaries
+See [`docs/build-android.md`](docs/build-android.md) for downloading host `llama.cpp` (`b13743`) and cross-compiling the Oryon-tuned `libggml-cpu.so` + patched Vulkan `libggml-vulkan.so` with Android NDK r29.
+
+Place scripts in `~/llama-rpc/` on the Linux host:
+```bash
+mkdir -p ~/llama-rpc/models
+cp scripts/*.sh scripts/ollama-proxy.py ~/llama-rpc/
+chmod +x ~/llama-rpc/*.sh ~/llama-rpc/ollama-proxy.py
+```
+
+Symlink or place `.gguf` models in `~/llama-rpc/models/` (for existing Ollama blobs):
+```bash
+ln -sf ~/.ollama/models/blobs/sha256-<hash> ~/llama-rpc/models/qwen4-35b-tw-dpo-v2.gguf
+```
+
+### 2. Optional: Optimize Dedicated Compute Phones (Reversible, No Root)
+Disables non-essential Samsung/Google background packages (`pm disable-user --user 0`), radios, and animations to free ~1.5–2.5 GB of physical RAM per phone:
+```bash
+~/llama-rpc/optimize-phone.sh
+# Restore any phone later:
+~/llama-rpc/restore-phone.sh <ADB_SERIAL>
+```
+
+### 3. Start / Manage the Cluster
+```bash
+# Default: Oryon CPU (-d CPU -t 6), USB RNDIS direct TCP, 32K ctx, No-Think
+~/llama-rpc/cluster.sh start
+
+# Check status & connected phones
+~/llama-rpc/cluster.sh status
+
+# View logs
+~/llama-rpc/cluster.sh logs
+
+# Override options on the fly:
+REASONING=on ~/llama-rpc/cluster.sh restart          # Re-enable thinking globally
+RPC_DEVICE=Vulkan0 ~/llama-rpc/cluster.sh restart    # Switch back to Adreno 830 Vulkan
+CTX_SIZE=16384 ~/llama-rpc/cluster.sh restart        # Adjust context window
+USE_RNDIS=0 ~/llama-rpc/cluster.sh restart           # Force adb forward fallback
+```
+
+### 4. Client Configuration
+- **Browser Web UI**: `http://<HOST_IP>:11434`
+- **Page Assist / Ollama Clients**: Ollama URL = `http://<HOST_IP>:11434` (no `/v1`)
+- **OpenAI-Compatible Clients**: Base URL = `http://<HOST_IP>:11434/v1`, API Key = `none`
+
+---
+
+## Repository Contents
+
+- [`scripts/cluster.sh`](scripts/cluster.sh) — Auto-discovers ADB phones, enables direct USB RNDIS networking, deploys/starts `ggml-rpc-server`, generates per-model `models-preset.ini`, and manages `llama-server` + `ollama-proxy.py`.
+- [`scripts/ollama-proxy.py`](scripts/ollama-proxy.py) — Zero-dependency dual-protocol reverse proxy translating Ollama native endpoints (`/api/tags`, `/api/chat`, `/api/generate`, `/api/show`, `/api/ps`, `/api/version`) while transparently passing `/v1/*` and the Web UI to `llama-server`.
+- [`scripts/optimize-phone.sh`](scripts/optimize-phone.sh) / [`scripts/restore-phone.sh`](scripts/restore-phone.sh) — Reversible non-root Android debloat & restore scripts.
+- [`patches/vulkan-qualcomm-mmvq.patch`](patches/vulkan-qualcomm-mmvq.patch) — 1-line `ggml-vulkan.cpp` patch enabling Qualcomm `int dot` MMVQ to avoid Adreno 830 `mul_mat_vec_q4_k` pipeline creation failures.
+- [`docs/research-and-benchmarks.md`](docs/research-and-benchmarks.md) — Full debugging & performance engineering report (OpenCL vs Vulkan vs Oryon CPU profiling, USB/PCIe analysis, Android 16 vs 17 comparison, MoE vs Dense findings).
+- [`docs/build-android.md`](docs/build-android.md) — Step-by-step NDK r29 cross-compilation and Ubuntu host setup commands.

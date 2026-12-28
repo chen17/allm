@@ -1,0 +1,7 @@
+*.log
+*.gguf
+disabled-packages-*.txt
+models-preset.ini
+__pycache__/
+*.pyc
+.DS_Store
