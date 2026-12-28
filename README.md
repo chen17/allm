@@ -133,6 +133,25 @@ USE_RNDIS=0 ~/llama-rpc/cluster.sh restart           # Force adb forward fallbac
 - **Host**: CPU/RAM/load of the coordinator, to confirm it is only doing system work.
 - Serial numbers are masked (`•••XYZ`); set `DASH_SHOW_SERIAL=1` to show them. Raw data: `GET /stats.json` (dashboard) and `GET /_proxy/stats` (proxy).
 
+**Power saving** (defaults, override via environment before `cluster.sh start`):
+
+| Variable | Default | Effect |
+| :--- | :---: | :--- |
+| `DASH_VIEWER_TIMEOUT_S` | `30` | No page fetch for 30 s → **phones are not polled at all** (zero adb traffic) |
+| `DASH_POLL_IDLE_S` | `15` | Phone poll interval while someone is viewing but nothing is generating |
+| `DASH_POLL_ACTIVE_S` | `2` | Phone poll interval while a request is in flight (and `DASH_ACTIVE_HOLD_S`=30 s after) |
+| `DASH_SLOW_S` | `60` | Battery (`dumpsys` binder call), temperatures and RNDIS IP refresh interval |
+| `DASH_ALWAYS_ON` | `0` | `1` = keep polling phones even with no viewer |
+
+The browser page also stops fetching while its tab is hidden. Measured on 3 phones:
+
+| Scenario | adb calls/min | Host CPU (dashboard) | Phone work per poll |
+| :--- | :---: | :---: | :---: |
+| Before (fixed 2 s, full script) | 90 | ~690 ms / 40 s | ~1026 ms (68 thermal zones + `dumpsys battery`) |
+| No viewer / tab hidden | **0** | ~120 ms / 40 s | none |
+| Viewer, cluster idle | **15** | ~320 ms / 40 s | ~94 ms fast tier (slow tier once per 60 s) |
+| Viewer, generating | ~20–90 | — | ~94 ms fast tier |
+
 ### 5. Client Configuration
 - **Browser Web UI**: `http://<HOST_IP>:11434`
 - **Page Assist / Ollama Clients**: Ollama URL = `http://<HOST_IP>:11434` (no `/v1`)

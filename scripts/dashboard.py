@@ -22,36 +22,49 @@ LISTEN_HOST = os.environ.get("DASH_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.environ.get("DASH_PORT", "11500"))
 PROXY_PORT = int(os.environ.get("PROXY_PORT", "11434"))
 BACKEND_PORT = int(os.environ.get("LLAMA_BACKEND_PORT", "11435"))
-POLL_S = float(os.environ.get("DASH_POLL_S", "2"))
+# Power saving: phones are only polled while someone is viewing the page.
+POLL_ACTIVE_S = float(os.environ.get("DASH_POLL_ACTIVE_S", "2"))     # while generating
+POLL_IDLE_S = float(os.environ.get("DASH_POLL_IDLE_S", "15"))        # viewer present, cluster idle
+SLOW_S = float(os.environ.get("DASH_SLOW_S", "60"))                  # battery / temperature / IP refresh
+VIEWER_TIMEOUT_S = float(os.environ.get("DASH_VIEWER_TIMEOUT_S", "30"))  # no page fetch -> stop polling phones
+ACTIVE_HOLD_S = float(os.environ.get("DASH_ACTIVE_HOLD_S", "30"))    # stay in fast mode after a request
+ALWAYS_ON = os.environ.get("DASH_ALWAYS_ON", "0") == "1"             # poll phones even with no viewer
 SHOW_SERIAL = os.environ.get("DASH_SHOW_SERIAL", "0") == "1"
 SERVER_LOG = os.path.join(BASE_DIR, "server.log")
 PRESET_FILE = os.path.join(BASE_DIR, "models-preset.ini")
-HISTORY = 150  # samples kept per series (~5 min at 2 s)
+HISTORY = 150  # samples kept per series
 
-PHONE_SCRIPT = r"""
+# Fast tier: a handful of procfs/sysfs reads, no binder calls.
+FAST_SCRIPT = r"""
 echo "stat=$(head -n1 /proc/stat)"
 grep -E '^(MemTotal|MemAvailable):' /proc/meminfo | sed 's/: */=/; s/ kB//'
-p=$(pidof ggml-rpc-server | awk '{print $1}')
+p=$(pidof ggml-rpc-server)
 if [ -n "$p" ]; then
-  echo "rss=$(awk '/VmRSS/{print $2}' /proc/$p/status)"
+  p=${p%% *}
+  echo "rss=$(grep VmRSS /proc/$p/status | tr -dc 0-9)"
   echo "rpc_cmd=$(tr '\0' ' ' < /proc/$p/cmdline)"
 fi
 echo "gpu_busy=$(tr -dc 0-9 < /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage)"
-echo "gpu_freq=$(cat /sys/class/kgsl/kgsl-3d0/devfreq/cur_freq 2>/dev/null)"
-echo "f_perf=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null)"
-echo "f_prime=$(cat /sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq 2>/dev/null)"
-for z in /sys/class/thermal/thermal_zone*; do
-  t=$(cat $z/type 2>/dev/null)
-  case "$t" in cpu-*|cpuss-*) echo "tc=$(cat $z/temp 2>/dev/null)";; gpuss-*) echo "tg=$(cat $z/temp 2>/dev/null)";; esac
-done
-dumpsys battery 2>/dev/null | grep -E '^ *(level|temperature|status|AC powered|USB powered):' | sed 's/^ *//; s/: */=/'
-echo "ip=$(ip -4 -o addr show rndis0 2>/dev/null | awk '{print $4}')"
+echo "gpu_freq=$(cat /sys/class/kgsl/kgsl-3d0/devfreq/cur_freq /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq /sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq 2>/dev/null | tr '\n' ' ')"
 """
 
+# Slow tier (every SLOW_S): temperatures from pre-discovered zones, battery (binder call), RNDIS IP.
+SLOW_SCRIPT = r"""
+echo "tc=$(cat {cpu_zones} 2>/dev/null | tr '\n' ' ')"
+echo "tg=$(cat {gpu_zones} 2>/dev/null | tr '\n' ' ')"
+dumpsys battery 2>/dev/null | grep -E '^ *(level|temperature|status|AC powered|USB powered):' | sed 's/^ *//; s/: */=/'
+echo "ip=$(ip -4 -o addr show rndis0 2>/dev/null | cut -d' ' -f7)"
+"""
+
+# Once per phone: identity + which thermal zones to read later.
 STATIC_SCRIPT = r"""
 echo "model=$(getprop ro.product.model)"
 echo "android=$(getprop ro.build.version.release)"
 echo "soc=$(getprop ro.soc.model)"
+for z in /sys/class/thermal/thermal_zone*; do
+  t=$(cat $z/type 2>/dev/null)
+  case "$t" in cpu-*|cpuss-*) echo "zc=$z/temp";; gpuss-*) echo "zg=$z/temp";; esac
+done
 """
 
 
@@ -69,7 +82,7 @@ def parse_kv(text):
         if "=" not in line:
             continue
         k, v = line.split("=", 1)
-        if k in ("tc", "tg"):
+        if k in ("zc", "zg"):
             multi.setdefault(k, []).append(v)
         else:
             out[k] = v
@@ -110,18 +123,45 @@ class Collector:
         self.requests = deque(maxlen=60)
         self.totals = {"gen_tokens": 0, "prompt_tokens": 0, "requests": 0}
         self.snapshot = {}
+        self.slow = {}            # serial -> (ts, dict) cached slow-tier metrics
+        self.last_view = 0.0
+        self.wake = threading.Event()
+        self.mode = "paused"
+        self.adb_calls = 0
+        self.adb_calls_window = deque(maxlen=600)
+
+    def viewed(self):
+        idle = (time.time() - self.last_view) > VIEWER_TIMEOUT_S
+        self.last_view = time.time()
+        if idle:
+            self.wake.set()
+
+    def adb(self, serial, script):
+        self.adb_calls += 1
+        self.adb_calls_window.append(time.time())
+        return sh(["adb", "-s", serial, "shell", script])
 
     # ---------- phones ----------
     def poll_phone(self, serial, results):
         if serial not in self.static:
-            kv, _ = parse_kv(sh(["adb", "-s", serial, "shell", STATIC_SCRIPT]))
+            kv, multi = parse_kv(self.adb(serial, STATIC_SCRIPT))
             if kv:
+                kv["zc"], kv["zg"] = multi.get("zc", []), multi.get("zg", [])
                 self.static[serial] = kv
-        raw = sh(["adb", "-s", serial, "shell", PHONE_SCRIPT])
-        kv, multi = parse_kv(raw)
+        kv, _ = parse_kv(self.adb(serial, FAST_SCRIPT))
         if not kv:
             results[serial] = {"serial": serial, "online": False}
             return
+        now = time.time()
+        slow_ts, slow = self.slow.get(serial, (0, {}))
+        if now - slow_ts >= SLOW_S:
+            st = self.static.get(serial, {})
+            script = SLOW_SCRIPT.replace("{cpu_zones}", " ".join(st.get("zc", [])) or "/dev/null") \
+                                .replace("{gpu_zones}", " ".join(st.get("zg", [])) or "/dev/null")
+            skv, _ = parse_kv(self.adb(serial, script))
+            if skv:
+                slow_ts, slow = now, skv
+                self.slow[serial] = (slow_ts, slow)
         cpu_pct = None
         parts = kv.get("stat", "").split()
         if len(parts) >= 8:
@@ -131,11 +171,13 @@ class Collector:
             if prev and total > prev[0]:
                 cpu_pct = round(100.0 * (1 - (idle - prev[1]) / (total - prev[0])), 1)
             self.prev_cpu[serial] = (total, idle)
-        tc = [to_int(x) / 1000 for x in multi.get("tc", []) if to_int(x) > 0]
-        tg = [to_int(x) / 1000 for x in multi.get("tg", []) if to_int(x) > 0]
+        freqs = (kv.get("gpu_freq", "").split() + ["0", "0", "0"])[:3]
+        tc = [to_int(x) / 1000 for x in slow.get("tc", "").split() if to_int(x) > 0]
+        tg = [to_int(x) / 1000 for x in slow.get("tg", "").split() if to_int(x) > 0]
         rpc_cmd = kv.get("rpc_cmd", "")
         dev = re.search(r"-d (\S+)", rpc_cmd)
         thr = re.search(r"-t (\d+)", rpc_cmd)
+        ip = slow.get("ip", "")
         results[serial] = {
             "serial": serial,
             "online": True,
@@ -147,16 +189,16 @@ class Collector:
             "rpc_device": dev.group(1) if dev else None,
             "rpc_threads": int(thr.group(1)) if thr else None,
             "gpu_busy": to_int(kv.get("gpu_busy"), None) if kv.get("gpu_busy") else None,
-            "gpu_mhz": to_int(kv.get("gpu_freq")) // 1_000_000,
-            "f_perf_mhz": to_int(kv.get("f_perf")) // 1000,
-            "f_prime_mhz": to_int(kv.get("f_prime")) // 1000,
+            "gpu_mhz": to_int(freqs[0]) // 1_000_000,
+            "f_perf_mhz": to_int(freqs[1]) // 1000,
+            "f_prime_mhz": to_int(freqs[2]) // 1000,
             "cpu_temp": round(max(tc), 1) if tc else None,
             "gpu_temp": round(max(tg), 1) if tg else None,
-            "battery": to_int(kv.get("level"), None),
-            "batt_temp": to_int(kv.get("temperature")) / 10 if kv.get("temperature") else None,
-            "charging": kv.get("status") in ("2", "5") or kv.get("USB powered") == "true" or kv.get("AC powered") == "true",
-            "ip": kv.get("ip", "").split("/")[0],
-            "ip_cidr": kv.get("ip", ""),
+            "battery": to_int(slow.get("level"), None),
+            "batt_temp": to_int(slow.get("temperature")) / 10 if slow.get("temperature") else None,
+            "charging": slow.get("status") in ("2", "5") or slow.get("USB powered") == "true" or slow.get("AC powered") == "true",
+            "ip": ip.split("/")[0],
+            "slow_age_s": round(now - slow_ts) if slow_ts else None,
         }
 
     def host_ifaces(self):
@@ -266,7 +308,9 @@ class Collector:
                 self.totals["requests"] += 1
 
     # ---------- main loop ----------
-    def poll(self):
+    def poll(self, poll_phones=True):
+        if not poll_phones:
+            return self.poll_local()
         serials = [l.split()[0] for l in sh(["adb", "devices"]).splitlines()[1:]
                    if l.strip().endswith("device")]
         results = {}
@@ -281,7 +325,7 @@ class Collector:
         phones = []
         for serial in sorted(results):
             ph = results[serial]
-            ph.update(self.static.get(serial, {}))
+            ph.update({k: v for k, v in self.static.get(serial, {}).items() if k not in ("zc", "zg")})
             ph["label"] = mask(serial)
             prefix = ".".join(ph.get("ip", "").split(".")[:3])
             iface = ifaces.get(prefix)
@@ -306,10 +350,8 @@ class Collector:
             if "--port" in args:
                 model_by_port[args[args.index("--port") + 1]] = m.get("id")
         proxy = http_json(f"http://127.0.0.1:{PROXY_PORT}/_proxy/stats") or {}
-        host = self.host_stats()
-        self.host_hist.append(host.get("cpu_pct") or 0)
-
         with self.lock:
+            host = {k: v for k, v in (self.snapshot.get("host") or {}).items() if k != "hist_cpu"}
             self.snapshot["loaded_model"] = loaded[0] if loaded else None
         self.tail_log(model_by_port)
 
@@ -334,15 +376,74 @@ class Collector:
         with self.lock:
             self.snapshot.update(snap)
 
+    def poll_local(self):
+        """Cheap tier: proxy stats, backend model status, log tail, host load. No adb."""
+        models = http_json(f"http://127.0.0.1:{BACKEND_PORT}/v1/models") or {}
+        loaded = [m.get("id") for m in models.get("data", []) if (m.get("status") or {}).get("value") == "loaded"]
+        proxy = http_json(f"http://127.0.0.1:{PROXY_PORT}/_proxy/stats") or {}
+        with self.lock:
+            self.snapshot["loaded_model"] = loaded[0] if loaded else None
+        self.tail_log({})
+        host = self.host_stats()
+        self.host_hist.append(host.get("cpu_pct") or 0)
+        with self.lock:
+            self.snapshot.update({
+                "ts": time.time(),
+                "host": dict(host, hist_cpu=list(self.host_hist)),
+                "proxy": {k: proxy.get(k) for k in ("inflight", "total", "errors", "by_path", "started")},
+                "recent_http": (proxy.get("recent") or [])[:15],
+                "recent_gen": list(self.requests)[:30],
+                "totals": dict(self.totals),
+            })
+        return proxy
+
+    def busy(self, proxy):
+        if (proxy or {}).get("inflight"):
+            return True
+        recent = (proxy or {}).get("recent") or []
+        last = max([r.get("ts", 0) + r.get("duration_s", 0) for r in recent[:1]] + [0])
+        return time.time() - last < ACTIVE_HOLD_S
+
     def run(self):
+        last_phone_poll = 0.0
         while True:
+            viewer = ALWAYS_ON or (time.time() - self.last_view) < VIEWER_TIMEOUT_S
+            if not viewer:
+                # Nobody is watching: no adb traffic at all, phones can stay idle.
+                self.mode = "paused"
+                self.publish_meta(None)
+                self.wake.wait(timeout=60)
+                self.wake.clear()
+                try:
+                    self.poll_local()
+                except Exception:
+                    pass
+                continue
             t0 = time.time()
             try:
-                self.poll()
+                proxy = self.poll_local()
+                self.mode = "active" if self.busy(proxy) else "idle"
+                interval = POLL_ACTIVE_S if self.mode == "active" else POLL_IDLE_S
+                if t0 - last_phone_poll >= interval:
+                    self.poll(poll_phones=True)
+                    last_phone_poll = time.time()
+                self.publish_meta(interval)
             except Exception as e:
                 with self.lock:
                     self.snapshot["error"] = str(e)
-            time.sleep(max(0.2, POLL_S - (time.time() - t0)))
+            # local tier is cheap; re-check every POLL_ACTIVE_S so we switch to fast mode quickly
+            self.wake.wait(timeout=max(0.2, POLL_ACTIVE_S - (time.time() - t0)))
+            self.wake.clear()
+
+    def publish_meta(self, interval):
+        now = time.time()
+        calls_min = sum(1 for t in self.adb_calls_window if now - t < 60)
+        with self.lock:
+            self.snapshot["power"] = {
+                "mode": self.mode, "phone_poll_s": interval, "slow_s": SLOW_S,
+                "viewer_timeout_s": VIEWER_TIMEOUT_S, "adb_calls_last_min": calls_min,
+                "adb_calls_total": self.adb_calls, "always_on": ALWAYS_ON,
+            }
 
 
 COLLECTOR = Collector()
@@ -401,7 +502,9 @@ async function tick(){
  $('clock').textContent=new Date().toLocaleString();
  const busy=(s.proxy.inflight||0)>0, c=s.cluster, last=(s.recent_gen||[])[0]||{};
  $('status').innerHTML=`<span class="dot" style="background:${s.host.llama_server?(busy?'var(--warn)':'var(--ok)'):'var(--bad)'}"></span>`+
-   (s.host.llama_server?(busy?`生成中（${s.proxy.inflight} 個請求）`:'閒置'):'llama-server 未執行');
+   (s.host.llama_server?(busy?`生成中（${s.proxy.inflight} 個請求）`:'閒置'):'llama-server 未執行')+
+   (s.power?` · <span class="mut">省電模式：${{active:'快速',idle:'慢速',paused:'暫停'}[s.power.mode]||s.power.mode}`+
+     `${s.power.phone_poll_s?`（手機每 ${s.power.phone_poll_s}s）`:''} · adb ${s.power.adb_calls_last_min}/分</span>`:'');
  const k=[["已載入模型",s.loaded_model||'—'],["在線手機 / RPC",`${c.phones_online} / ${c.rpc_running}`],
   ["叢集記憶體使用",`${gb(c.rss_kb)} / ${gb(c.mem_total_kb)} GB`],["剩餘可用",`${gb(c.mem_avail_kb)} GB`],
   ["上次生成",last.tg_tps?`${last.tg_tps.toFixed(2)} tok/s`:'—'],["上次 Prompt",last.pp_tps?`${last.pp_tps.toFixed(1)} tok/s`:'—'],
@@ -428,7 +531,11 @@ async function tick(){
  $('http').innerHTML=(s.recent_http||[]).slice(0,12).map(r=>`<tr><td>${t(r.ts)}</td><td>${r.client}</td><td>${r.path}</td><td>${r.model||'—'}</td>
    <td style="color:${r.status>=400||!r.status?'var(--bad)':'var(--ok)'}">${r.status||'—'}</td><td>${r.duration_s}s</td></tr>`).join('')||'<tr><td colspan=6 class="mut">尚無資料</td></tr>';
 }
-tick();setInterval(tick,2000);
+let timer=null;
+function start(){if(!timer){tick();timer=setInterval(tick,2000)}}
+function stop(){clearInterval(timer);timer=null;$('status').textContent='已暫停（分頁在背景，手機停止輪詢）'}
+document.addEventListener('visibilitychange',()=>document.hidden?stop():start());
+start();
 </script></body></html>"""
 
 
@@ -450,6 +557,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             return self._send(200, HTML, "text/html; charset=utf-8")
         if path == "/stats.json":
+            COLLECTOR.viewed()
             with COLLECTOR.lock:
                 data = json.dumps(COLLECTOR.snapshot, ensure_ascii=False)
             return self._send(200, data, "application/json; charset=utf-8")
