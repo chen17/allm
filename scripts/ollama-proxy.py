@@ -59,6 +59,51 @@ def utc_now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+
+def normalize_system_messages(path, j):
+    """Merge multiple system/developer messages into the first system/instructions slot
+    so strict Jinja templates (e.g. Qwen) do not fail with 'System message must be at the beginning'."""
+    def extract_text(content):
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+                elif isinstance(part, str):
+                    parts.append(part)
+            return "\n".join(parts)
+        return ""
+
+    if path.startswith("/v1/responses") and isinstance(j.get("input"), list):
+        sys_parts = []
+        if isinstance(j.get("instructions"), str) and j["instructions"]:
+            sys_parts.append(j["instructions"])
+        new_input = []
+        for item in j["input"]:
+            if isinstance(item, dict) and item.get("role") in ("system", "developer"):
+                txt = extract_text(item.get("content"))
+                if txt:
+                    sys_parts.append(txt)
+            else:
+                new_input.append(item)
+        if sys_parts:
+            j["instructions"] = "\n\n".join(sys_parts)
+            j["input"] = new_input
+    elif path.startswith("/v1/chat/completions") and isinstance(j.get("messages"), list):
+        sys_parts = []
+        rest = []
+        for msg in j["messages"]:
+            if isinstance(msg, dict) and msg.get("role") in ("system", "developer"):
+                txt = extract_text(msg.get("content"))
+                if txt:
+                    sys_parts.append(txt)
+            else:
+                rest.append(msg)
+        if sys_parts:
+            j["messages"] = [{"role": "system", "content": "\n\n".join(sys_parts)}] + rest
+
 def resolve_model(name):
     if not name:
         return "qwen4-35b-tw-dpo-v2"
@@ -517,8 +562,10 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         if body and self.path.startswith("/v1/") and "json" in (self.headers.get("Content-Type") or ""):
             try:
                 j = json.loads(body.decode("utf-8"))
-                if isinstance(j, dict) and "model" in j:
-                    j["model"] = resolve_model(j["model"])
+                if isinstance(j, dict):
+                    if "model" in j:
+                        j["model"] = resolve_model(j["model"])
+                    normalize_system_messages(target_path, j)
                     body = json.dumps(j).encode("utf-8")
             except Exception:
                 pass
