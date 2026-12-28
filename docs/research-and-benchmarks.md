@@ -113,6 +113,51 @@ Running [`scripts/optimize-phone.sh`](../scripts/optimize-phone.sh) disabled 42�
 
 ## 6. Further Optimization Ideas (Future Work)
 
-1. **Speculative Decoding**: Run a 4B draft model on one phone or enable `qwen4exp` MTP head for potential 1.5–2× decode gains.
+1. **Speculative Decoding**: Tested in §7. Built-in MTP with 1 draft token gives +11% and is enabled; larger drafts and a separate 4B draft model were slower.
 2. **Host iGPU (`Radeon 760M` on Phoenix1)**: Installing `mesa-vulkan-drivers` + `libvulkan1` on the AMD host enables zero-latency host iGPU offload for hybrid 80B–120B MoE models.
 3. **Data-Parallel Multi-Instance Mode**: For high concurrency with ≤10 GB models, run independent native `llama-server` instances on each phone (using native Adreno OpenCL + Hexagon HTP0 NPU without RPC) behind a load balancer on port `11434`.
+
+---
+
+## 7. Speculative Decoding & Tensor Parallelism Experiments
+
+All runs: 3× SM8750 over USB RNDIS, `ggml-rpc-server -d CPU -t 6`, `-fa on`, No-Think, `temperature=0`, 200 generated tokens, same Traditional Chinese prompt. Driver: [`bench/spec_bench.py`](../bench/spec_bench.py).
+
+### 7.1 Speculative decoding on `qwen4-35b-tw-dpo-v2` (35B-A3B MoE)
+
+The GGUF ships one built-in MTP/NextN block (`qwen4exp.nextn_predict_layers = 1`, `blk.40.nextn.*`) that is ignored unless `--spec-type draft-mtp` is set.
+
+| Config | Draft acceptance | Mean accepted len | `tg` (tok/s) | vs. baseline |
+| :--- | :---: | :---: | :---: | :---: |
+| Baseline (no speculation) | — | — | `6.46` | — |
+| **`--spec-type draft-mtp --spec-draft-n-max 1`** | **67.2%** (80/119) | 1.67 | **`7.19`** (live: `7.27`) | **+11%** |
+| `draft-mtp`, `n-max 2` | 40.0% (88/220) | 1.80 | `5.84` | −10% |
+| `draft-mtp`, `n-max 3` | 34.7% (101/291) | 2.03 | `5.93` | −8% |
+| `draft-simple`, 4B Q4_K_M draft on host CPU (`-devd none`), `n-max 3` | 30.4% (66/217) | 1.90 | `1.75` | **−73%** |
+
+Findings:
+- **Only MTP with one draft token helps.** On a MoE model, verifying K draft tokens in one batch touches more distinct experts than decoding 1 token, so verification cost grows with K. Combined with falling acceptance, `n-max ≥ 2` is a net loss.
+- **A separate 4B draft model is much worse**: low acceptance (different fine-tune / architecture) plus the draft itself costs ~65 ms/token on the host CPU.
+- **4B MTP is not available**: `qwen4b-tw-dpo-v2` declares `nextn_predict_layers = 1`, but its MTP tensors were dropped during the fine-tune export (`GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj")`).
+- **Applied**: `cluster.sh` now sets `spec-type = draft-mtp` + `spec-draft-n-max = 1` for the 35B preset only.
+
+### 7.2 Tensor parallelism (`-sm tensor`) across phones
+
+Note: `--shard`/`--ple` in this build only loads extra GGUF shard files; it is **not** tensor parallelism. The parallel mode is `-sm tensor` (experimental, requires flash attention, `--fit` not supported). It uses the meta backend, which all-reduces each layer's partial results either:
+- **directly between RPC servers** (`ggml_backend_rpc_comm_init`, port = rank-0 port + 1000, **2 ranks only**, endpoints must be mutually reachable), or
+- via a **host-mediated fallback** (tensor copies through the host) when direct comm is unavailable (`GGML_RPC_NO_COMM=1`, >2 ranks, or unreachable peers).
+
+Phones on separate RNDIS subnets cannot reach each other, so direct comm was tested by chaining `adb forward` (host → phone A:51052) with `adb reverse` (phone B:51052 → host:51052).
+
+`qwen4b-tw-dpo-v2-q4_k_m`, `llama-bench -p 64 -n 32`:
+
+| Phones | Transport / all-reduce path | `-sm layer` pp64 / tg32 | `-sm tensor` pp64 / tg32 |
+| :---: | :--- | :---: | :---: |
+| 2 | RNDIS, host-mediated fallback | `48.38` / `9.64` | `20.07` / **`1.20`** |
+| 3 | RNDIS, host-mediated fallback | `47.45` / `8.46` | `13.78` / **`0.62`** |
+| 2 | adb, **direct phone↔phone** (forward+reverse chain) | `49.42` / `9.78` | `28.81` / *timed out (>4 min for 32 tokens)* |
+
+Findings:
+- **Tensor parallelism works functionally, but is 8–14× slower on decode.** Every layer needs at least one all-reduce. With ~1–2 ms per USB/TCP round trip, 33–41 layers × multiple round trips costs far more than the compute saved by splitting each layer.
+- Direct phone↔phone all-reduce improves prefill (20 → 29 tok/s) but decode remains unusable.
+- **Conclusion**: on USB-tethered phones, keep `-sm layer`. Tensor parallelism would need a low-latency interconnect (RDMA / NVLink-class), not 1 ms TCP hops.

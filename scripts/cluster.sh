@@ -73,6 +73,9 @@ reasoning = $REASONING
 
 [qwen4-35b-tw-dpo-v2]
 model = $MODELS_DIR/qwen4-35b-tw-dpo-v2.gguf
+# built-in MTP head, 1 draft token: +11% decode (n=2/3 were slower)
+spec-type = draft-mtp
+spec-draft-n-max = 1
 
 [qwen4b-tw-dpo-v2-q4_k_m]
 model = $MODELS_DIR/qwen4b-tw-dpo-v2-q4_k_m.gguf

@@ -48,6 +48,7 @@ All measurements collected end-to-end against `llama-server` (`b13743`) across t
 | **`qwen4-35b-tw-dpo-v2`** | 2 phones, **USB RNDIS TCP**, Vulkan | `2.48 tok/s` | `5.28 tok/s` | Eliminated `adb` userspace hop |
 | **`qwen4-35b-tw-dpo-v2`** | 3 phones, USB RNDIS, Vulkan (`32K ctx`) | `2.18 tok/s` | `4.55–6.31 tok/s` | 32K ctx, ~7.5 GB/phone |
 | **`qwen4-35b-tw-dpo-v2`** | 3 phones, USB RNDIS, **Oryon CPU `-t 6` + `-fa on`** (`32K ctx`) | **`10.78–35.02 tok/s`** | **`5.84–7.28 tok/s`** | **12–16×** prefill, **5–6×** gen vs initial |
+| **`qwen4-35b-tw-dpo-v2`** | Same + **built-in MTP speculative decoding** (`draft-mtp`, `n-max 1`) | `9.77 tok/s` | **`7.27 tok/s`** (live) | +11% vs same config without MTP |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** (2.7 GB Dense) | 2 phones, `adb forward`, Vulkan | `2.33 tok/s` | `3.44 tok/s` | Cross-phone split overhead |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | 2 phones, USB RNDIS, Vulkan | `3.61 tok/s` | `3.88 tok/s` | |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 phone pinned (`RPC0`)**, USB RNDIS, **Oryon CPU `-t 6`** | **`21.57–54.92 tok/s`** | **`15.86 tok/s`** | **4.6×** gen (faster than host 8600G CPU!) |
@@ -64,6 +65,20 @@ Measured warm via streaming `/v1/chat/completions` (`temperature=0`, `max_tokens
 | **`qwen4b-tw-dpo-v2-q4_k_m`** (1 phone) | **No-Think** | **`4.05 s` (2.40× faster)** | **`5.82 s` (2.13× faster)** | **`0`** | `52` | `4.32` / `11.48 tok/s` |
 
 *\*Note: For 35B No-Think, the model emitted a detailed multi-paragraph response up to the `max_tokens=256` cap rather than stopping after 2 sentences, while visible output started **3.61× sooner** (`8.18 s` vs `29.53 s`).*
+
+---
+
+### 3. Speculative Decoding & Tensor Parallelism (Experimental)
+
+| Experiment | Result | Decision |
+| :--- | :--- | :--- |
+| 35B built-in MTP, 1 draft token | **+11%** decode (`6.46 → 7.19`, live `7.27 tok/s`), 67% acceptance | **Enabled** for 35B |
+| 35B built-in MTP, 2–3 draft tokens | −8% to −10% (MoE verification cost grows with K) | Off |
+| 4B as draft model for 35B | −73% (30% acceptance) | Off |
+| `-sm tensor` across 2–3 phones (host-mediated all-reduce) | Decode **8–14× slower** (`9.64 → 1.20`, `8.46 → 0.62 tok/s`) | Keep `-sm layer` |
+| `-sm tensor`, 2 phones, direct phone↔phone all-reduce via `adb forward`+`adb reverse` | Prefill 20 → 29 tok/s, decode still unusable | Keep `-sm layer` |
+
+Details: [`docs/research-and-benchmarks.md` §7](docs/research-and-benchmarks.md#7-speculative-decoding--tensor-parallelism-experiments).
 
 ---
 
@@ -122,6 +137,7 @@ USE_RNDIS=0 ~/llama-rpc/cluster.sh restart           # Force adb forward fallbac
 - [`scripts/cluster.sh`](scripts/cluster.sh) — Auto-discovers ADB phones, enables direct USB RNDIS networking, deploys/starts `ggml-rpc-server`, generates per-model `models-preset.ini`, and manages `llama-server` + `ollama-proxy.py`.
 - [`scripts/ollama-proxy.py`](scripts/ollama-proxy.py) — Zero-dependency dual-protocol reverse proxy translating Ollama native endpoints (`/api/tags`, `/api/chat`, `/api/generate`, `/api/show`, `/api/ps`, `/api/version`) while transparently passing `/v1/*` and the Web UI to `llama-server`.
 - [`scripts/optimize-phone.sh`](scripts/optimize-phone.sh) / [`scripts/restore-phone.sh`](scripts/restore-phone.sh) — Reversible non-root Android debloat & restore scripts.
+- [`bench/spec_bench.py`](bench/spec_bench.py) — Starts a temporary `llama-server` per config and measures prefill/decode speed and draft acceptance (used for the speculative decoding experiments).
 - [`patches/vulkan-qualcomm-mmvq.patch`](patches/vulkan-qualcomm-mmvq.patch) — 1-line `ggml-vulkan.cpp` patch enabling Qualcomm `int dot` MMVQ to avoid Adreno 830 `mul_mat_vec_q4_k` pipeline creation failures.
 - [`docs/research-and-benchmarks.md`](docs/research-and-benchmarks.md) — Full debugging & performance engineering report (OpenCL vs Vulkan vs Oryon CPU profiling, USB/PCIe analysis, Android 16 vs 17 comparison, MoE vs Dense findings).
 - [`docs/build-android.md`](docs/build-android.md) — Step-by-step NDK r29 cross-compilation and Ubuntu host setup commands.
