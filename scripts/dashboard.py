@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Android LLM cluster dashboard (stdlib only).
+
+Polls every phone over adb, the llama-server backend, the Ollama/OpenAI proxy and
+the llama-server log, and serves a live web page.
+
+  http://<HOST_IP>:11500/            (direct)
+  http://<HOST_IP>:11434/dashboard/  (through ollama-proxy.py)
+"""
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.request
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE_DIR = os.path.expanduser(os.environ.get("LLAMA_RPC_DIR", "~/llama-rpc"))
+LISTEN_HOST = os.environ.get("DASH_HOST", "0.0.0.0")
+LISTEN_PORT = int(os.environ.get("DASH_PORT", "11500"))
+PROXY_PORT = int(os.environ.get("PROXY_PORT", "11434"))
+BACKEND_PORT = int(os.environ.get("LLAMA_BACKEND_PORT", "11435"))
+POLL_S = float(os.environ.get("DASH_POLL_S", "2"))
+SHOW_SERIAL = os.environ.get("DASH_SHOW_SERIAL", "0") == "1"
+SERVER_LOG = os.path.join(BASE_DIR, "server.log")
+PRESET_FILE = os.path.join(BASE_DIR, "models-preset.ini")
+HISTORY = 150  # samples kept per series (~5 min at 2 s)
+
+PHONE_SCRIPT = r"""
+echo "stat=$(head -n1 /proc/stat)"
+grep -E '^(MemTotal|MemAvailable):' /proc/meminfo | sed 's/: */=/; s/ kB//'
+p=$(pidof ggml-rpc-server | awk '{print $1}')
+if [ -n "$p" ]; then
+  echo "rss=$(awk '/VmRSS/{print $2}' /proc/$p/status)"
+  echo "rpc_cmd=$(tr '\0' ' ' < /proc/$p/cmdline)"
+fi
+echo "gpu_busy=$(tr -dc 0-9 < /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage)"
+echo "gpu_freq=$(cat /sys/class/kgsl/kgsl-3d0/devfreq/cur_freq 2>/dev/null)"
+echo "f_perf=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null)"
+echo "f_prime=$(cat /sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq 2>/dev/null)"
+for z in /sys/class/thermal/thermal_zone*; do
+  t=$(cat $z/type 2>/dev/null)
+  case "$t" in cpu-*|cpuss-*) echo "tc=$(cat $z/temp 2>/dev/null)";; gpuss-*) echo "tg=$(cat $z/temp 2>/dev/null)";; esac
+done
+dumpsys battery 2>/dev/null | grep -E '^ *(level|temperature|status|AC powered|USB powered):' | sed 's/^ *//; s/: */=/'
+echo "ip=$(ip -4 -o addr show rndis0 2>/dev/null | awk '{print $4}')"
+"""
+
+STATIC_SCRIPT = r"""
+echo "model=$(getprop ro.product.model)"
+echo "android=$(getprop ro.build.version.release)"
+echo "soc=$(getprop ro.soc.model)"
+"""
+
+
+def sh(cmd, timeout=8):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+def parse_kv(text):
+    out, multi = {}, {}
+    for line in text.splitlines():
+        line = line.strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k in ("tc", "tg"):
+            multi.setdefault(k, []).append(v)
+        else:
+            out[k] = v
+    return out, multi
+
+
+def to_int(v, default=0):
+    try:
+        return int(float(v))
+    except Exception:
+        return default
+
+
+def mask(serial):
+    return serial if SHOW_SERIAL else ("•••" + serial[-3:])
+
+
+def http_json(url, timeout=3):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
+class Collector:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.static = {}          # serial -> {model, android, soc}
+        self.prev_cpu = {}        # serial -> (total, idle)
+        self.prev_net = {}        # iface -> (t, rx, tx)
+        self.prev_host_cpu = None
+        self.phone_hist = {}      # serial -> {"cpu": deque, "rss": deque}
+        self.host_hist = deque(maxlen=HISTORY)
+        self.log_offset = 0
+        self.log_inode = None
+        self.pending = {}
+        self.requests = deque(maxlen=60)
+        self.totals = {"gen_tokens": 0, "prompt_tokens": 0, "requests": 0}
+        self.snapshot = {}
+
+    # ---------- phones ----------
+    def poll_phone(self, serial, results):
+        if serial not in self.static:
+            kv, _ = parse_kv(sh(["adb", "-s", serial, "shell", STATIC_SCRIPT]))
+            if kv:
+                self.static[serial] = kv
+        raw = sh(["adb", "-s", serial, "shell", PHONE_SCRIPT])
+        kv, multi = parse_kv(raw)
+        if not kv:
+            results[serial] = {"serial": serial, "online": False}
+            return
+        cpu_pct = None
+        parts = kv.get("stat", "").split()
+        if len(parts) >= 8:
+            vals = [int(x) for x in parts[1:9]]
+            total, idle = sum(vals), vals[3] + vals[4]
+            prev = self.prev_cpu.get(serial)
+            if prev and total > prev[0]:
+                cpu_pct = round(100.0 * (1 - (idle - prev[1]) / (total - prev[0])), 1)
+            self.prev_cpu[serial] = (total, idle)
+        tc = [to_int(x) / 1000 for x in multi.get("tc", []) if to_int(x) > 0]
+        tg = [to_int(x) / 1000 for x in multi.get("tg", []) if to_int(x) > 0]
+        rpc_cmd = kv.get("rpc_cmd", "")
+        dev = re.search(r"-d (\S+)", rpc_cmd)
+        thr = re.search(r"-t (\d+)", rpc_cmd)
+        results[serial] = {
+            "serial": serial,
+            "online": True,
+            "cpu_pct": cpu_pct,
+            "mem_total_kb": to_int(kv.get("MemTotal")),
+            "mem_avail_kb": to_int(kv.get("MemAvailable")),
+            "rss_kb": to_int(kv.get("rss")),
+            "rpc_running": bool(rpc_cmd),
+            "rpc_device": dev.group(1) if dev else None,
+            "rpc_threads": int(thr.group(1)) if thr else None,
+            "gpu_busy": to_int(kv.get("gpu_busy"), None) if kv.get("gpu_busy") else None,
+            "gpu_mhz": to_int(kv.get("gpu_freq")) // 1_000_000,
+            "f_perf_mhz": to_int(kv.get("f_perf")) // 1000,
+            "f_prime_mhz": to_int(kv.get("f_prime")) // 1000,
+            "cpu_temp": round(max(tc), 1) if tc else None,
+            "gpu_temp": round(max(tg), 1) if tg else None,
+            "battery": to_int(kv.get("level"), None),
+            "batt_temp": to_int(kv.get("temperature")) / 10 if kv.get("temperature") else None,
+            "charging": kv.get("status") in ("2", "5") or kv.get("USB powered") == "true" or kv.get("AC powered") == "true",
+            "ip": kv.get("ip", "").split("/")[0],
+            "ip_cidr": kv.get("ip", ""),
+        }
+
+    def host_ifaces(self):
+        out = {}
+        for line in sh(["ip", "-4", "-o", "addr"]).splitlines():
+            m = re.search(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+)\.\d+/24", line)
+            if m:
+                out[m.group(2)] = m.group(1)
+        return out
+
+    def net_rate(self, iface):
+        try:
+            base = f"/sys/class/net/{iface}/statistics/"
+            rx = int(open(base + "rx_bytes").read())
+            tx = int(open(base + "tx_bytes").read())
+        except Exception:
+            return None, None
+        now = time.time()
+        prev = self.prev_net.get(iface)
+        self.prev_net[iface] = (now, rx, tx)
+        if not prev or now <= prev[0]:
+            return None, None
+        dt = now - prev[0]
+        # host rx = phone -> host, host tx = host -> phone
+        return round((rx - prev[1]) / dt / 1024, 1), round((tx - prev[2]) / dt / 1024, 1)
+
+    # ---------- host ----------
+    def host_stats(self):
+        cpu_pct = None
+        try:
+            vals = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
+            total, idle = sum(vals), vals[3] + vals[4]
+            if self.prev_host_cpu and total > self.prev_host_cpu[0]:
+                cpu_pct = round(100.0 * (1 - (idle - self.prev_host_cpu[1]) / (total - self.prev_host_cpu[0])), 1)
+            self.prev_host_cpu = (total, idle)
+        except Exception:
+            pass
+        mem = {}
+        try:
+            for line in open("/proc/meminfo"):
+                k, v = line.split(":", 1)
+                if k in ("MemTotal", "MemAvailable"):
+                    mem[k] = int(v.split()[0])
+        except Exception:
+            pass
+        procs = sh(["pgrep", "-af", "llama-server|ollama-proxy.py|dashboard.py"])
+        return {
+            "cpu_pct": cpu_pct,
+            "mem_total_kb": mem.get("MemTotal", 0),
+            "mem_avail_kb": mem.get("MemAvailable", 0),
+            "load": open("/proc/loadavg").read().split()[:3],
+            "llama_server": "llama-server" in procs,
+            "proxy": "ollama-proxy.py" in procs,
+        }
+
+    def rpc_order(self):
+        try:
+            for line in open(PRESET_FILE):
+                if line.strip().startswith("rpc"):
+                    eps = line.split("=", 1)[1].strip().split(",")
+                    return [e.split(":")[0] for e in eps]
+        except Exception:
+            pass
+        return []
+
+    # ---------- server.log ----------
+    RE_PROMPT = re.compile(r"prompt eval time =\s*([\d.]+) ms /\s*(\d+) tokens.*?([\d.]+) tokens per second")
+    RE_EVAL = re.compile(r"(?<!prompt )eval time =\s*([\d.]+) ms /\s*(\d+) (?:tokens|runs).*?([\d.]+) tokens per second")
+    RE_DRAFT = re.compile(r"draft acceptance = ([\d.]+)")
+    RE_CHILD = re.compile(r"^\[(\d+)\]")
+
+    def tail_log(self, model_by_port):
+        try:
+            st = os.stat(SERVER_LOG)
+        except Exception:
+            return
+        if self.log_inode != st.st_ino or st.st_size < self.log_offset:
+            self.log_inode, self.log_offset = st.st_ino, 0
+        if st.st_size == self.log_offset:
+            return
+        with open(SERVER_LOG, "r", errors="replace") as f:
+            f.seek(self.log_offset)
+            data = f.read()
+            self.log_offset = f.tell()
+        now = time.time()
+        for line in data.splitlines():
+            m = self.RE_CHILD.match(line)
+            key = m.group(1) if m else "main"
+            mp = self.RE_PROMPT.search(line)
+            if mp:
+                self.pending[key] = {"prompt_ms": float(mp.group(1)), "prompt_n": int(mp.group(2)),
+                                     "pp_tps": float(mp.group(3))}
+                continue
+            md = self.RE_DRAFT.search(line)
+            if md and key in self.pending:
+                self.pending[key]["draft_accept"] = float(md.group(1))
+                continue
+            me = self.RE_EVAL.search(line)
+            if me:
+                rec = self.pending.pop(key, {})
+                rec.update({"gen_ms": float(me.group(1)), "gen_n": int(me.group(2)),
+                            "tg_tps": float(me.group(3)), "ts": now,
+                            "model": model_by_port.get(key) or self.snapshot.get("loaded_model")})
+                self.requests.appendleft(rec)
+                self.totals["gen_tokens"] += rec["gen_n"]
+                self.totals["prompt_tokens"] += rec.get("prompt_n", 0)
+                self.totals["requests"] += 1
+
+    # ---------- main loop ----------
+    def poll(self):
+        serials = [l.split()[0] for l in sh(["adb", "devices"]).splitlines()[1:]
+                   if l.strip().endswith("device")]
+        results = {}
+        threads = [threading.Thread(target=self.poll_phone, args=(s, results), daemon=True) for s in serials]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        ifaces = self.host_ifaces()
+        order = self.rpc_order()
+        phones = []
+        for serial in sorted(results):
+            ph = results[serial]
+            ph.update(self.static.get(serial, {}))
+            ph["label"] = mask(serial)
+            prefix = ".".join(ph.get("ip", "").split(".")[:3])
+            iface = ifaces.get(prefix)
+            ph["host_iface"] = iface
+            ph["net_up_kbs"], ph["net_down_kbs"] = self.net_rate(iface) if iface else (None, None)
+            ph["rpc_index"] = order.index(ph["ip"]) if ph.get("ip") in order else None
+            hist = self.phone_hist.setdefault(serial, {"cpu": deque(maxlen=HISTORY), "rss": deque(maxlen=HISTORY)})
+            hist["cpu"].append(ph.get("cpu_pct") or 0)
+            hist["rss"].append(round(ph.get("rss_kb", 0) / 1048576, 2))
+            ph["hist_cpu"] = list(hist["cpu"])
+            phones.append(ph)
+            ph.pop("serial", None)
+        phones.sort(key=lambda p: (p["rpc_index"] is None, p["rpc_index"] if p["rpc_index"] is not None else 99))
+
+        models = http_json(f"http://127.0.0.1:{BACKEND_PORT}/v1/models") or {}
+        model_list = [{"id": m.get("id"), "status": (m.get("status") or {}).get("value")}
+                      for m in models.get("data", [])]
+        loaded = [m["id"] for m in model_list if m["status"] == "loaded"]
+        model_by_port = {}
+        for m in models.get("data", []):
+            args = (m.get("status") or {}).get("args") or []
+            if "--port" in args:
+                model_by_port[args[args.index("--port") + 1]] = m.get("id")
+        proxy = http_json(f"http://127.0.0.1:{PROXY_PORT}/_proxy/stats") or {}
+        host = self.host_stats()
+        self.host_hist.append(host.get("cpu_pct") or 0)
+
+        with self.lock:
+            self.snapshot["loaded_model"] = loaded[0] if loaded else None
+        self.tail_log(model_by_port)
+
+        snap = {
+            "ts": time.time(),
+            "host": dict(host, hist_cpu=list(self.host_hist)),
+            "phones": phones,
+            "models": model_list,
+            "loaded_model": loaded[0] if loaded else None,
+            "proxy": {k: proxy.get(k) for k in ("inflight", "total", "errors", "by_path", "started")},
+            "recent_http": (proxy.get("recent") or [])[:15],
+            "recent_gen": list(self.requests)[:30],
+            "totals": dict(self.totals),
+            "cluster": {
+                "phones_online": sum(1 for p in phones if p.get("online")),
+                "rpc_running": sum(1 for p in phones if p.get("rpc_running")),
+                "mem_total_kb": sum(p.get("mem_total_kb", 0) for p in phones),
+                "mem_avail_kb": sum(p.get("mem_avail_kb", 0) for p in phones),
+                "rss_kb": sum(p.get("rss_kb", 0) for p in phones),
+            },
+        }
+        with self.lock:
+            self.snapshot.update(snap)
+
+    def run(self):
+        while True:
+            t0 = time.time()
+            try:
+                self.poll()
+            except Exception as e:
+                with self.lock:
+                    self.snapshot["error"] = str(e)
+            time.sleep(max(0.2, POLL_S - (time.time() - t0)))
+
+
+COLLECTOR = Collector()
+
+HTML = r"""<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Android LLM Cluster</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--line:#30363d;--fg:#e6edf3;--mut:#8b949e;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--acc:#58a6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,Segoe UI,Roboto,"Noto Sans TC",sans-serif}
+header{display:flex;align-items:center;gap:16px;padding:14px 20px;border-bottom:1px solid var(--line)}
+header h1{font-size:18px;margin:0}.dot{width:10px;height:10px;border-radius:50%;display:inline-block;margin-right:6px}
+.wrap{padding:16px 20px;display:grid;gap:16px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.kpi,.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.kpi .v{font-size:22px;font-weight:600}.kpi .l,.mut{color:var(--mut);font-size:12px}
+.phones{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.ph h3{margin:0 0 6px;font-size:15px;display:flex;justify-content:space-between;align-items:center}
+.tag{font-size:11px;padding:2px 7px;border-radius:999px;border:1px solid var(--line);color:var(--mut)}
+.tag.on{color:var(--ok);border-color:var(--ok)}.tag.off{color:var(--bad);border-color:var(--bad)}
+.row{display:flex;justify-content:space-between;margin:4px 0}
+.bar{height:8px;background:#21262d;border-radius:4px;overflow:hidden;margin:3px 0 8px}
+.bar>i{display:block;height:100%;background:var(--acc)}
+canvas{width:100%;height:46px;display:block}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+th{color:var(--mut);font-weight:500}.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:900px){.two{grid-template-columns:1fr}}
+</style></head><body>
+<header><h1>📱 Android LLM Cluster</h1><span id="status" class="mut">loading…</span><span style="flex:1"></span><span id="clock" class="mut"></span></header>
+<div class="wrap">
+  <div class="kpis" id="kpis"></div>
+  <div class="phones" id="phones"></div>
+  <div class="two">
+    <div class="card"><div class="row"><b>生成速度（最近請求）</b><span class="mut">tok/s</span></div><canvas id="tgChart" style="height:120px"></canvas></div>
+    <div class="card"><div class="row"><b>AMD 主機（只負責系統）</b><span class="mut" id="hostTxt"></span></div><canvas id="hostChart" style="height:120px"></canvas></div>
+  </div>
+  <div class="two">
+    <div class="card"><b>最近生成</b><table><thead><tr><th>時間</th><th>模型</th><th>Prompt</th><th>生成</th><th>pp tok/s</th><th>tg tok/s</th><th>MTP</th></tr></thead><tbody id="gen"></tbody></table></div>
+    <div class="card"><b>最近 API 請求</b><table><thead><tr><th>時間</th><th>來源</th><th>路徑</th><th>模型</th><th>狀態</th><th>耗時</th></tr></thead><tbody id="http"></tbody></table></div>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const gb=kb=>(kb/1048576).toFixed(1);
+const t=ts=>new Date(ts*1000).toLocaleTimeString();
+const col=(v,w,b)=>v==null?'var(--mut)':v>=b?'var(--bad)':v>=w?'var(--warn)':'var(--ok)';
+function spark(c,data,max,color){const r=c.getBoundingClientRect(),d=devicePixelRatio||1;c.width=r.width*d;c.height=r.height*d;
+ const g=c.getContext('2d');g.scale(d,d);g.clearRect(0,0,r.width,r.height);if(!data.length)return;
+ const m=max||Math.max(1,...data);g.strokeStyle=color;g.fillStyle=color+'33';g.lineWidth=1.5;g.beginPath();
+ data.forEach((v,i)=>{const x=data.length<2?0:i*(r.width/(data.length-1)),y=r.height-2-(v/m)*(r.height-4);i?g.lineTo(x,y):g.moveTo(x,y)});
+ g.stroke();g.lineTo(r.width,r.height);g.lineTo(0,r.height);g.closePath();g.fill();}
+function bar(p,c){return `<div class="bar"><i style="width:${Math.min(100,Math.max(0,p||0))}%;background:${c||'var(--acc)'}"></i></div>`}
+async function tick(){
+ let s;try{s=await (await fetch('stats.json',{cache:'no-store'})).json()}catch(e){$('status').textContent='dashboard 離線';return}
+ $('clock').textContent=new Date().toLocaleString();
+ const busy=(s.proxy.inflight||0)>0, c=s.cluster, last=(s.recent_gen||[])[0]||{};
+ $('status').innerHTML=`<span class="dot" style="background:${s.host.llama_server?(busy?'var(--warn)':'var(--ok)'):'var(--bad)'}"></span>`+
+   (s.host.llama_server?(busy?`生成中（${s.proxy.inflight} 個請求）`:'閒置'):'llama-server 未執行');
+ const k=[["已載入模型",s.loaded_model||'—'],["在線手機 / RPC",`${c.phones_online} / ${c.rpc_running}`],
+  ["叢集記憶體使用",`${gb(c.rss_kb)} / ${gb(c.mem_total_kb)} GB`],["剩餘可用",`${gb(c.mem_avail_kb)} GB`],
+  ["上次生成",last.tg_tps?`${last.tg_tps.toFixed(2)} tok/s`:'—'],["上次 Prompt",last.pp_tps?`${last.pp_tps.toFixed(1)} tok/s`:'—'],
+  ["累計生成 tokens",s.totals.gen_tokens.toLocaleString()],["API 請求 / 錯誤",`${s.proxy.total??0} / ${s.proxy.errors??0}`]];
+ $('kpis').innerHTML=k.map(([l,v])=>`<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div></div>`).join('');
+ $('phones').innerHTML=s.phones.map((p,i)=>{if(!p.online)return `<div class="card ph"><h3>${p.label}<span class="tag off">離線</span></h3></div>`;
+  const memUsed=100*(1-p.mem_avail_kb/p.mem_total_kb);
+  return `<div class="card ph"><h3><span>${p.rpc_index!=null?'RPC'+p.rpc_index+' · ':''}${p.model||''} <span class="mut">${p.label}</span></span>
+   <span class="tag ${p.rpc_running?'on':'off'}">${p.rpc_running?(p.rpc_device||'RPC')+(p.rpc_threads?' -t '+p.rpc_threads:''):'RPC 停止'}</span></h3>
+   <div class="mut">Android ${p.android||'?'} · ${p.soc||''} · ${p.ip||'無 RNDIS'}</div>
+   <div class="row"><span>CPU</span><span>${p.cpu_pct??'—'}% · ${p.f_prime_mhz} / ${p.f_perf_mhz} MHz</span></div>${bar(p.cpu_pct,col(p.cpu_pct,70,95))}
+   <canvas id="pc${i}"></canvas>
+   <div class="row"><span>記憶體（模型 ${gb(p.rss_kb)} GB）</span><span>剩 ${gb(p.mem_avail_kb)} / ${gb(p.mem_total_kb)} GB</span></div>${bar(memUsed,col(memUsed,80,92))}
+   <div class="row"><span>GPU</span><span>${p.gpu_busy??'—'}% · ${p.gpu_mhz} MHz</span></div>
+   <div class="row"><span>溫度 CPU / GPU / 電池</span><span style="color:${col(p.cpu_temp,70,85)}">${p.cpu_temp??'—'}° / ${p.gpu_temp??'—'}° / ${p.batt_temp??'—'}°</span></div>
+   <div class="row"><span>電量</span><span>${p.battery??'—'}% ${p.charging?'⚡':''}</span></div>
+   <div class="row"><span>USB 流量 ↑手機→主機 / ↓主機→手機</span><span>${p.net_up_kbs??'—'} / ${p.net_down_kbs??'—'} KB/s</span></div></div>`}).join('');
+ s.phones.forEach((p,i)=>{const c=$('pc'+i);if(c)spark(c,p.hist_cpu||[],100,'#58a6ff')});
+ const tg=(s.recent_gen||[]).slice().reverse().map(r=>r.tg_tps||0);spark($('tgChart'),tg,0,'#3fb950');
+ spark($('hostChart'),s.host.hist_cpu||[],100,'#d29922');
+ $('hostTxt').textContent=`CPU ${s.host.cpu_pct??'—'}% · RAM 剩 ${gb(s.host.mem_avail_kb)} / ${gb(s.host.mem_total_kb)} GB · load ${s.host.load.join(' ')}`;
+ $('gen').innerHTML=(s.recent_gen||[]).slice(0,12).map(r=>`<tr><td>${t(r.ts)}</td><td>${r.model||'—'}</td><td>${r.prompt_n??'—'}</td><td>${r.gen_n}</td>
+   <td>${r.pp_tps?.toFixed(1)??'—'}</td><td><b>${r.tg_tps?.toFixed(2)}</b></td><td>${r.draft_accept!=null?(r.draft_accept*100).toFixed(0)+'%':'—'}</td></tr>`).join('')||'<tr><td colspan=7 class="mut">尚無資料</td></tr>';
+ $('http').innerHTML=(s.recent_http||[]).slice(0,12).map(r=>`<tr><td>${t(r.ts)}</td><td>${r.client}</td><td>${r.path}</td><td>${r.model||'—'}</td>
+   <td style="color:${r.status>=400||!r.status?'var(--bad)':'var(--ok)'}">${r.status||'—'}</td><td>${r.duration_s}s</td></tr>`).join('')||'<tr><td colspan=6 class="mut">尚無資料</td></tr>';
+}
+tick();setInterval(tick,2000);
+</script></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype):
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            return self._send(200, HTML, "text/html; charset=utf-8")
+        if path == "/stats.json":
+            with COLLECTOR.lock:
+                data = json.dumps(COLLECTOR.snapshot, ensure_ascii=False)
+            return self._send(200, data, "application/json; charset=utf-8")
+        return self._send(404, "not found", "text/plain")
+
+
+if __name__ == "__main__":
+    threading.Thread(target=COLLECTOR.run, daemon=True).start()
+    print(f"[dashboard] http://{LISTEN_HOST}:{LISTEN_PORT}/", flush=True)
+    ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler).serve_forever()

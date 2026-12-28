@@ -125,7 +125,15 @@ CTX_SIZE=16384 ~/llama-rpc/cluster.sh restart        # Adjust context window
 USE_RNDIS=0 ~/llama-rpc/cluster.sh restart           # Force adb forward fallback
 ```
 
-### 4. Client Configuration
+### 4. Monitoring Dashboard
+`cluster.sh start` also launches [`scripts/dashboard.py`](scripts/dashboard.py) (stdlib only, polls every 2 s):
+- **URL**: `http://<HOST_IP>:11500/` or `http://<HOST_IP>:11434/dashboard/`
+- **Per phone**: RPC role/backend/threads, CPU % (+5-min sparkline), Prime/Perf core clocks, RAM used by the model and free RAM, GPU busy/clock, CPU/GPU/battery temperature, battery level and charging, USB RNDIS throughput (read from the host-side interface).
+- **Cluster**: loaded model, in-flight requests, cluster memory, last prefill/decode speed, cumulative generated tokens, MTP draft acceptance per request, recent API calls (client, path, model, status, duration).
+- **Host**: CPU/RAM/load of the coordinator, to confirm it is only doing system work.
+- Serial numbers are masked (`•••XYZ`); set `DASH_SHOW_SERIAL=1` to show them. Raw data: `GET /stats.json` (dashboard) and `GET /_proxy/stats` (proxy).
+
+### 5. Client Configuration
 - **Browser Web UI**: `http://<HOST_IP>:11434`
 - **Page Assist / Ollama Clients**: Ollama URL = `http://<HOST_IP>:11434` (no `/v1`)
 - **OpenAI-Compatible Clients**: Base URL = `http://<HOST_IP>:11434/v1`, API Key = `none`
@@ -136,6 +144,7 @@ USE_RNDIS=0 ~/llama-rpc/cluster.sh restart           # Force adb forward fallbac
 
 - [`scripts/cluster.sh`](scripts/cluster.sh) — Auto-discovers ADB phones, enables direct USB RNDIS networking, deploys/starts `ggml-rpc-server`, generates per-model `models-preset.ini`, and manages `llama-server` + `ollama-proxy.py`.
 - [`scripts/ollama-proxy.py`](scripts/ollama-proxy.py) — Zero-dependency dual-protocol reverse proxy translating Ollama native endpoints (`/api/tags`, `/api/chat`, `/api/generate`, `/api/show`, `/api/ps`, `/api/version`) while transparently passing `/v1/*` and the Web UI to `llama-server`.
+- [`scripts/dashboard.py`](scripts/dashboard.py) — Live web dashboard for phones, models, requests and host load.
 - [`scripts/optimize-phone.sh`](scripts/optimize-phone.sh) / [`scripts/restore-phone.sh`](scripts/restore-phone.sh) — Reversible non-root Android debloat & restore scripts.
 - [`bench/spec_bench.py`](bench/spec_bench.py) — Starts a temporary `llama-server` per config and measures prefill/decode speed and draft acceptance (used for the speculative decoding experiments).
 - [`patches/vulkan-qualcomm-mmvq.patch`](patches/vulkan-qualcomm-mmvq.patch) — 1-line `ggml-vulkan.cpp` patch enabling Qualcomm `int dot` MMVQ to avoid Adreno 830 `mul_mat_vec_q4_k` pipeline creation failures.

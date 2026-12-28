@@ -8,6 +8,8 @@ MODELS_DIR="${MODELS_DIR:-$BASE_DIR/models}"
 PRESET_FILE="$BASE_DIR/models-preset.ini"
 SERVER_LOG="$BASE_DIR/server.log"
 PROXY_LOG="$BASE_DIR/proxy.log"
+DASH_LOG="$BASE_DIR/dashboard.log"
+DASH_PORT="${DASH_PORT:-11500}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-11434}"
 BACKEND_PORT="${BACKEND_PORT:-11435}"
@@ -26,7 +28,8 @@ USE_RNDIS="${USE_RNDIS:-1}"
 REMOTE_DIR="/data/local/tmp/llama-rpc-vk"
 
 stop_all() {
-  echo "[cluster] Stopping ollama-proxy and llama-server..."
+  echo "[cluster] Stopping dashboard, ollama-proxy and llama-server..."
+  pkill -f "^python3 .*dashboard\.py" 2>/dev/null || true
   pkill -f "^python3 .*ollama-proxy\.py" 2>/dev/null || true
   pkill -x llama-server 2>/dev/null || true
   sleep 1
@@ -185,15 +188,22 @@ start_all() {
 
   sleep 2
   echo "[cluster] Starting Ollama+OpenAI proxy on http://$HOST:$PORT -> 127.0.0.1:$BACKEND_PORT..."
-  setsid env PROXY_HOST="$HOST" PROXY_PORT="$PORT" LLAMA_BACKEND_PORT="$BACKEND_PORT" MODELS_DIR="$MODELS_DIR" \
+  setsid env PROXY_HOST="$HOST" PROXY_PORT="$PORT" LLAMA_BACKEND_PORT="$BACKEND_PORT" MODELS_DIR="$MODELS_DIR" DASH_PORT="$DASH_PORT" \
     python3 "$BASE_DIR/ollama-proxy.py" \
     </dev/null >"$PROXY_LOG" 2>&1 &
+
+  echo "[cluster] Starting dashboard on http://$HOST:$DASH_PORT ..."
+  pkill -f "^python3 .*dashboard\.py" 2>/dev/null || true
+  setsid env DASH_PORT="$DASH_PORT" PROXY_PORT="$PORT" LLAMA_BACKEND_PORT="$BACKEND_PORT" LLAMA_RPC_DIR="$BASE_DIR" \
+    python3 "$BASE_DIR/dashboard.py" \
+    </dev/null >"$DASH_LOG" 2>&1 &
 
   sleep 1
   if ss -tln | grep -q ":$PORT "; then
     local lan_ip
     lan_ip=$(hostname -I | awk '{print $1}')
     echo "[cluster] Ready! Ollama & OpenAI API + Web UI: http://${lan_ip}:${PORT} (backend=$RPC_DEVICE, threads=$RPC_THREADS)"
+    echo "[cluster] Dashboard: http://${lan_ip}:${DASH_PORT}/  (or http://${lan_ip}:${PORT}/dashboard/)"
   else
     echo "[cluster] ERROR: proxy failed to listen on port $PORT." >&2
     tail -n 20 "$PROXY_LOG" "$SERVER_LOG" >&2
@@ -218,8 +228,8 @@ status_all() {
     fi
   done
   echo "=== Host Processes ==="
-  pgrep -af "ollama-proxy.py|llama-server" || echo "  STOPPED"
-  ss -tlnp | grep -E ":$PORT |:$BACKEND_PORT " || true
+  pgrep -af "ollama-proxy.py|llama-server|dashboard.py" || echo "  STOPPED"
+  ss -tlnp | grep -E ":$PORT |:$BACKEND_PORT |:$DASH_PORT " || true
   echo "=== Available Models ==="
   curl -s "http://127.0.0.1:$BACKEND_PORT/v1/models" 2>/dev/null | python3 -c "
 import sys, json

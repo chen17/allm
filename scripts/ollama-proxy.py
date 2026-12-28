@@ -8,7 +8,9 @@ import http.client
 import json
 import os
 import sys
+import threading
 import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -16,6 +18,13 @@ BACKEND_HOST = os.environ.get("LLAMA_BACKEND_HOST", "127.0.0.1")
 BACKEND_PORT = int(os.environ.get("LLAMA_BACKEND_PORT", "11435"))
 LISTEN_HOST = os.environ.get("PROXY_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.environ.get("PROXY_PORT", "11434"))
+DASH_PORT = int(os.environ.get("DASH_PORT", "11500"))
+
+# Request statistics exposed at /_proxy/stats for the dashboard
+INFER_PATHS = {"/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
+               "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/completion"}
+STATS_LOCK = threading.Lock()
+STATS = {"started": time.time(), "inflight": 0, "total": 0, "errors": 0, "by_path": {}, "recent": deque(maxlen=100)}
 MODELS_DIR = os.environ.get("MODELS_DIR", os.path.expanduser("~/llama-rpc/models"))
 
 # Map Ollama-style names (including :latest / namespace) -> llama-server model IDs
@@ -94,8 +103,8 @@ def map_ollama_options(opts, payload):
             payload[dst] = opts[k]
 
 
-def backend_request(method, path, body=None, headers=None, timeout=600):
-    conn = http.client.HTTPConnection(BACKEND_HOST, BACKEND_PORT, timeout=timeout)
+def backend_request(method, path, body=None, headers=None, timeout=600, host=None, port=None):
+    conn = http.client.HTTPConnection(host or BACKEND_HOST, port or BACKEND_PORT, timeout=timeout)
     hdrs = headers or {}
     if body is not None and "Content-Type" not in hdrs:
         hdrs["Content-Type"] = "application/json"
@@ -125,11 +134,52 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def send_response(self, code, message=None):
+        self._status = code
+        super().send_response(code, message)
+
     def _read_body(self):
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length <= 0:
             return b""
-        return self.rfile.read(length)
+        body = self.rfile.read(length)
+        try:
+            j = json.loads(body.decode("utf-8"))
+            if isinstance(j, dict) and j.get("model"):
+                self._req_model = str(j["model"])
+        except Exception:
+            pass
+        return body
+
+    def _tracked(self, fn):
+        path = urlsplit(self.path).path
+        if path not in INFER_PATHS:
+            return fn()
+        t0 = time.time()
+        self._status, self._req_model = None, None
+        with STATS_LOCK:
+            STATS["inflight"] += 1
+        try:
+            return fn()
+        finally:
+            dur = time.time() - t0
+            status = self._status or 0
+            with STATS_LOCK:
+                STATS["inflight"] -= 1
+                STATS["total"] += 1
+                if status >= 400 or status == 0:
+                    STATS["errors"] += 1
+                STATS["by_path"][path] = STATS["by_path"].get(path, 0) + 1
+                STATS["recent"].appendleft({
+                    "ts": t0, "client": self.client_address[0], "path": path,
+                    "model": resolve_model(self._req_model) if self._req_model else None,
+                    "status": status, "duration_s": round(dur, 2),
+                })
+
+    def _stats_json(self):
+        with STATS_LOCK:
+            snap = dict(STATS, recent=list(STATS["recent"]), by_path=dict(STATS["by_path"]))
+        return self._send_json(200, snap)
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -142,6 +192,20 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path == "/_proxy/stats":
+            return self._stats_json()
+        if path == "/dashboard":
+            self.send_response(302)
+            self.send_header("Location", "/dashboard/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path.startswith("/dashboard/"):
+            return self._proxy_passthrough(port=DASH_PORT, path=self.path[len("/dashboard"):])
+        return self._tracked(self._do_get_inner)
+
+    def _do_get_inner(self):
+        path = urlsplit(self.path).path
         if path == "/api/version":
             return self._send_json(200, {"version": "0.14.0-llama-rpc"})
         if path == "/api/tags":
@@ -151,6 +215,9 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         return self._proxy_passthrough()
 
     def do_POST(self):
+        return self._tracked(self._do_post_inner)
+
+    def _do_post_inner(self):
         path = urlsplit(self.path).path
         if path == "/api/show":
             return self._handle_api_show()
@@ -443,7 +510,8 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         embs = [item["embedding"] for item in d.get("data", [])]
         self._send_json(200, {"model": orig_model, "embeddings": embs, "embedding": embs[0] if embs else []})
 
-    def _proxy_passthrough(self):
+    def _proxy_passthrough(self, port=None, path=None):
+        target_path = path or self.path
         body = self._read_body() if self.command in ("POST", "PUT", "PATCH") else None
         # Rewrite Ollama-style model aliases on OpenAI endpoints too
         if body and self.path.startswith("/v1/") and "json" in (self.headers.get("Content-Type") or ""):
@@ -465,7 +533,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             fwd_headers["Content-Length"] = str(len(body))
 
         try:
-            conn, resp = backend_request(self.command, self.path, body=body, headers=fwd_headers, timeout=600)
+            conn, resp = backend_request(self.command, target_path, body=body, headers=fwd_headers, timeout=600, port=port)
         except Exception as e:
             return self._send_json(502, {"error": f"Backend unreachable: {e}"})
 
