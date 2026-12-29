@@ -17,6 +17,8 @@ CTX_SIZE="${CTX_SIZE:-65536}"
 RPC_DEVICE="${RPC_DEVICE:-CPU}"
 RPC_THREADS="${RPC_THREADS:-auto}"
 REASONING="${REASONING:-off}"
+PRELOAD_MODELS="${PRELOAD_MODELS:-1}"
+MODELS_MAX="${MODELS_MAX:-auto}"
 # Minimum free physical RAM (MiB) to preserve on every Android device (avoids zram/kswapd thrashing)
 MIN_FREE_AVAIL_MIB="${MIN_FREE_AVAIL_MIB:-1800}"
 if [ "$RPC_DEVICE" = "Vulkan0" ]; then
@@ -125,7 +127,26 @@ calc_device_fit_target() {
 
 generate_presets() {
   local rpc_csv="$1"
-  local fit_csv="${2:-$FIT_TARGET}"
+  local fit_csv="$2"
+  shift 2
+  local -a rpcs=() fits=()
+  IFS=',' read -r -a rpcs <<< "$rpc_csv"
+  IFS=',' read -r -a fits <<< "$fit_csv"
+  local n_devs="${#rpcs[@]}"
+
+  # Pool 1: top 3 flagship devices (or all devices if <3) for 35B models
+  local pool1_rpc="$rpc_csv"
+  local pool1_fit="$fit_csv"
+  if [ "$n_devs" -ge 3 ]; then
+    pool1_rpc="${rpcs[0]},${rpcs[1]},${rpcs[2]}"
+    if [ "$RPC_DEVICE" = "Vulkan0" ]; then
+      pool1_fit="8200,8200,8200"
+    else
+      pool1_fit="4200,4200,4200"
+    fi
+  fi
+
+  # Global [*] spans ALL connected devices (automatic full-cluster pool for >36 GB 50B-80B models)
   cat << PRE > "$PRESET_FILE"
 [*]
 rpc = $rpc_csv
@@ -137,50 +158,107 @@ flash-attn = on
 jinja = true
 reasoning = $REASONING
 PRE
+
+  PRELOAD_TARGETS=()
+  if [ -f "$MODELS_DIR/qwen4b-tw-dpo-v2-q4_k_m.gguf" ] && [ "$n_devs" -ge 4 ]; then
+    PRELOAD_TARGETS+=("qwen4b-tw-dpo-v2-q4_k_m")
+  fi
+  if [ -f "$MODELS_DIR/qwen4b-tw-dpo-v2-q8_0.gguf" ] && [ "$n_devs" -ge 5 ]; then
+    PRELOAD_TARGETS+=("qwen4b-tw-dpo-v2-q8_0")
+  fi
   if [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf" ]; then
     cat << PRE >> "$PRESET_FILE"
 
 [qwen4-35b-tw-ud35-vl-64k]
 model = $MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf
 mmproj = $MODELS_DIR/qwen4-35b-tw-ud35-vl/mmproj-F16.gguf
+rpc = $pool1_rpc
+fit-target = $pool1_fit
 spec-type = draft-mtp
 spec-draft-n-max = 1
 PRE
+    PRELOAD_TARGETS+=("qwen4-35b-tw-ud35-vl-64k")
   fi
-  cat << PRE >> "$PRESET_FILE"
+
+  if [ -f "$MODELS_DIR/qwen4-35b-tw-dpo-v2.gguf" ]; then
+    cat << PRE >> "$PRESET_FILE"
 
 [qwen4-35b-tw-dpo-v2]
 model = $MODELS_DIR/qwen4-35b-tw-dpo-v2.gguf
+rpc = $pool1_rpc
+fit-target = $pool1_fit
 # built-in MTP head, 1 draft token: +11% decode (n=2/3 were slower)
 spec-type = draft-mtp
 spec-draft-n-max = 1
+PRE
+    if [ ! -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf" ]; then
+      PRELOAD_TARGETS+=("qwen4-35b-tw-dpo-v2")
+    fi
+  fi
+
+  # Pool 2: RPC3 dedicated fast 4B model when >=4 devices; otherwise shares RPC0 on demand
+  if [ -f "$MODELS_DIR/qwen4b-tw-dpo-v2-q4_k_m.gguf" ]; then
+    if [ "$n_devs" -ge 4 ]; then
+      cat << PRE >> "$PRESET_FILE"
 
 [qwen4b-tw-dpo-v2-q4_k_m]
 model = $MODELS_DIR/qwen4b-tw-dpo-v2-q4_k_m.gguf
-device = RPC0
+rpc = ${rpcs[3]}
+fit-target = ${fits[3]}
+ctx-size = 32768
+PRE
+    else
+      cat << PRE >> "$PRESET_FILE"
+
+[qwen4b-tw-dpo-v2-q4_k_m]
+model = $MODELS_DIR/qwen4b-tw-dpo-v2-q4_k_m.gguf
+rpc = ${rpcs[0]}
+fit-target = ${fits[0]}
+PRE
+    fi
+  fi
+
+  # Pool 3: RPC4 dedicated Q8_0 / utility model when >=5 devices; otherwise RPC3/RPC0 on demand
+  if [ -f "$MODELS_DIR/qwen4b-tw-dpo-v2-q8_0.gguf" ]; then
+    if [ "$n_devs" -ge 5 ]; then
+      cat << PRE >> "$PRESET_FILE"
 
 [qwen4b-tw-dpo-v2-q8_0]
 model = $MODELS_DIR/qwen4b-tw-dpo-v2-q8_0.gguf
-device = RPC0
+rpc = ${rpcs[4]}
+fit-target = 4800
+ctx-size = 16384
 PRE
-  if [ -f "$MODELS_DIR/Qwen4-35B-A3B-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" ]; then
-    cat << PRE >> "$PRESET_FILE"
+    elif [ "$n_devs" -eq 4 ]; then
+      cat << PRE >> "$PRESET_FILE"
 
-[qwen4-35b-a3b-ud-q4-k-xl]
-model = $MODELS_DIR/Qwen4-35B-A3B-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
-mmproj = $MODELS_DIR/Qwen4-35B-A3B-UD-Q4_K_XL/mmproj-F16.gguf
-spec-type = draft-mtp
-spec-draft-n-max = 1
+[qwen4b-tw-dpo-v2-q8_0]
+model = $MODELS_DIR/qwen4b-tw-dpo-v2-q8_0.gguf
+rpc = ${rpcs[3]}
+fit-target = ${fits[3]}
+ctx-size = 16384
 PRE
+    else
+      cat << PRE >> "$PRESET_FILE"
+
+[qwen4b-tw-dpo-v2-q8_0]
+model = $MODELS_DIR/qwen4b-tw-dpo-v2-q8_0.gguf
+rpc = ${rpcs[0]}
+fit-target = ${fits[0]}
+PRE
+    fi
   fi
+
   if [ -f "$MODELS_DIR/neutrino-2/Neutrino-2-Q5_0.gguf" ]; then
     cat << PRE >> "$PRESET_FILE"
 
 [neutrino-2-q5_0]
 model = $MODELS_DIR/neutrino-2/Neutrino-2-Q5_0.gguf
+rpc = $pool1_rpc
+fit-target = $pool1_fit
 PRE
   fi
-  # Also auto-include any extra .gguf files user drops into MODELS_DIR
+  # Any extra .gguf files (>36 GB 50B-80B models, etc.) inherit [*] (all 5 devices!)
   for f in "$MODELS_DIR"/*.gguf; do
     [ -e "$f" ] || continue
     local name
@@ -284,18 +362,29 @@ start_all() {
   echo "[cluster] Verifying RPC devices ($rpc_csv):"
   LD_LIBRARY_PATH="$HOST_DIR" "$HOST_DIR/llama-server" --rpc "$rpc_csv" --list-devices
 
-  echo "[cluster] Starting llama-server backend on 127.0.0.1:$BACKEND_PORT (preset: $PRESET_FILE)..."
+  local eff_models_max="$MODELS_MAX"
+  if [ "$eff_models_max" = "auto" ]; then
+    if [ "${#rpc_list[@]}" -ge 5 ]; then
+      eff_models_max=3
+    elif [ "${#rpc_list[@]}" -eq 4 ]; then
+      eff_models_max=2
+    else
+      eff_models_max=1
+    fi
+  fi
+
+  echo "[cluster] Starting llama-server backend on 127.0.0.1:$BACKEND_PORT (preset: $PRESET_FILE, models-max: $eff_models_max)..."
   setsid env LD_LIBRARY_PATH="$HOST_DIR" \
     "$HOST_DIR/llama-server" \
       --host 127.0.0.1 \
       --port "$BACKEND_PORT" \
       --models-preset "$PRESET_FILE" \
-      --models-max 1 \
+      --models-max "$eff_models_max" \
       </dev/null >"$SERVER_LOG" 2>&1 &
 
   sleep 2
   echo "[cluster] Starting Ollama+OpenAI proxy on http://$HOST:$PORT -> 127.0.0.1:$BACKEND_PORT..."
-  setsid env PROXY_HOST="$HOST" PROXY_PORT="$PORT" LLAMA_BACKEND_PORT="$BACKEND_PORT" MODELS_DIR="$MODELS_DIR" DASH_PORT="$DASH_PORT" \
+  setsid env PROXY_HOST="$HOST" PROXY_PORT="$PORT" LLAMA_BACKEND_PORT="$BACKEND_PORT" MODELS_DIR="$MODELS_DIR" PRESET_FILE="$PRESET_FILE" DASH_PORT="$DASH_PORT" \
     python3 "$BASE_DIR/ollama-proxy.py" \
     </dev/null >"$PROXY_LOG" 2>&1 &
 
@@ -304,6 +393,34 @@ start_all() {
   setsid env DASH_PORT="$DASH_PORT" PROXY_PORT="$PORT" LLAMA_BACKEND_PORT="$BACKEND_PORT" LLAMA_RPC_DIR="$BASE_DIR" \
     python3 "$BASE_DIR/dashboard.py" \
     </dev/null >"$DASH_LOG" 2>&1 &
+
+  if [ "$PRELOAD_MODELS" = "1" ] && [ "${#PRELOAD_TARGETS[@]}" -gt 0 ]; then
+    echo "[cluster] Queuing sequential resident model preload: ${PRELOAD_TARGETS[*]}"
+    setsid bash -c '
+      sleep 2
+      for m in "$@"; do
+        curl -sf -X POST "http://127.0.0.1:'"$BACKEND_PORT"'/models/load" \
+          -H "Content-Type: application/json" \
+          -d "{\"model\":\"$m\"}" >/dev/null 2>&1 || true
+        for _ in $(seq 1 120); do
+          st=$(curl -sf "http://127.0.0.1:'"$BACKEND_PORT"'/v1/models" 2>/dev/null | python3 -c "
+import sys, json
+try:
+    for x in json.load(sys.stdin).get(\"data\", []):
+        if x.get(\"id\") == sys.argv[1]:
+            print((x.get(\"status\") or {}).get(\"value\", \"\"))
+            break
+except Exception:
+    pass
+" "$m")
+          if [ -z "$st" ] || [ "$st" = "loaded" ] || [ "$st" = "failed" ]; then
+            break
+          fi
+          sleep 2
+        done
+      done
+    ' _ "${PRELOAD_TARGETS[@]}" </dev/null >/dev/null 2>&1 &
+  fi
 
   sleep 1
   if ss -tln | grep -q ":$PORT "; then

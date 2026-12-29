@@ -354,6 +354,7 @@ class Collector:
         with self.lock:
             host = {k: v for k, v in (self.snapshot.get("host") or {}).items() if k != "hist_cpu"}
             self.snapshot["loaded_model"] = loaded[0] if loaded else None
+            self.snapshot["loaded_models"] = loaded
         self.tail_log(model_by_port)
 
         snap = {
@@ -362,6 +363,7 @@ class Collector:
             "phones": phones,
             "models": model_list,
             "loaded_model": loaded[0] if loaded else None,
+            "loaded_models": loaded,
             "proxy": {k: proxy.get(k) for k in ("inflight", "total", "errors", "by_path", "started")},
             "recent_http": (proxy.get("recent") or [])[:15],
             "recent_gen": list(self.requests)[:30],
@@ -384,6 +386,7 @@ class Collector:
         proxy = http_json(f"http://127.0.0.1:{PROXY_PORT}/_proxy/stats") or {}
         with self.lock:
             self.snapshot["loaded_model"] = loaded[0] if loaded else None
+            self.snapshot["loaded_models"] = loaded
         self.tail_log({})
         host = self.host_stats()
         self.host_hist.append(host.get("cpu_pct") or 0)
@@ -506,7 +509,9 @@ async function tick(){
    (s.host.llama_server?(busy?`生成中（${s.proxy.inflight} 個請求）`:'閒置'):'llama-server 未執行')+
    (s.power?` · <span class="mut">省電模式：${{active:'快速',idle:'慢速',paused:'暫停'}[s.power.mode]||s.power.mode}`+
      `${s.power.phone_poll_s?`（手機每 ${s.power.phone_poll_s}s）`:''} · adb ${s.power.adb_calls_last_min}/分</span>`:'');
- const k=[["已載入模型",s.loaded_model||'—'],["在線手機 / RPC",`${c.phones_online} / ${c.rpc_running}`],
+ const lm=s.loaded_models&&s.loaded_models.length?s.loaded_models:(s.loaded_model?[s.loaded_model]:[]);
+ const lmHtml=lm.length>1?`<span style="font-size:13px;line-height:1.35;display:block">${lm.join('<br>')}</span>`:(lm[0]||'—');
+ const k=[[`常駐模型 (${lm.length})`,lmHtml],["在線手機 / RPC",`${c.phones_online} / ${c.rpc_running}`],
   ["叢集記憶體使用",`${gb(c.rss_kb)} / ${gb(c.mem_total_kb)} GB`],["剩餘可用",`${gb(c.mem_avail_kb)} GB`],
   ["上次生成",last.tg_tps?`${last.tg_tps.toFixed(2)} tok/s`:'—'],["上次 Prompt",last.pp_tps?`${last.pp_tps.toFixed(1)} tok/s`:'—'],
   ["累計生成 tokens",s.totals.gen_tokens.toLocaleString()],["API 請求 / 錯誤",`${s.proxy.total??0} / ${s.proxy.errors??0}`]];

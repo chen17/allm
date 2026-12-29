@@ -22,13 +22,19 @@ DASH_PORT = int(os.environ.get("DASH_PORT", "11500"))
 
 # Request statistics exposed at /_proxy/stats for the dashboard
 INFER_PATHS = {"/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
-               "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/completion"}
+               "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses", "/completion"}
 STATS_LOCK = threading.Lock()
+POOL_LOCK = threading.Lock()
 STATS = {"started": time.time(), "inflight": 0, "total": 0, "errors": 0, "by_path": {}, "recent": deque(maxlen=100)}
 MODELS_DIR = os.environ.get("MODELS_DIR", os.path.expanduser("~/llama-rpc/models"))
+PRESET_FILE = os.environ.get("PRESET_FILE", os.path.join(os.path.dirname(MODELS_DIR.rstrip("/")), "models-preset.ini"))
 
 # Map Ollama-style names (including :latest / namespace) -> llama-server model IDs
 MODEL_ALIASES = {
+    "qwen4-35b-tw-ud35-vl-64k": "qwen4-35b-tw-ud35-vl-64k",
+    "qwen4-35b-tw-ud35-vl-64k:latest": "qwen4-35b-tw-ud35-vl-64k",
+    "qwen4-35b-tw-ud35-vl": "qwen4-35b-tw-ud35-vl-64k",
+    "qwen4-35b-tw-ud35-vl:latest": "qwen4-35b-tw-ud35-vl-64k",
     "qwen4-35b-tw-dpo-v2": "qwen4-35b-tw-dpo-v2",
     "qwen4-35b-tw-dpo-v2:latest": "qwen4-35b-tw-dpo-v2",
     "seventeenus/qwen4-35b-tw-dpo-v2": "qwen4-35b-tw-dpo-v2",
@@ -46,6 +52,7 @@ MODEL_ALIASES = {
 }
 
 OLLAMA_CATALOG = [
+    ("qwen4-35b-tw-ud35-vl-64k:latest", "qwen4-35b-tw-ud35-vl-64k", "35B", "UD-Q4_K_XL", "qwen4exp"),
     ("qwen4-35b-tw-dpo-v2:latest", "qwen4-35b-tw-dpo-v2", "35B", "Q4_K_M/Q8_0", "qwen4exp"),
     ("seventeenus/qwen4-35b-tw-dpo-v2:latest", "qwen4-35b-tw-dpo-v2", "35B", "Q4_K_M/Q8_0", "qwen4exp"),
     ("qwen4b-tw-dpo-v2:latest", "qwen4b-tw-dpo-v2-q8_0", "4B", "Q8_0", "qwen35"),
@@ -106,7 +113,7 @@ def normalize_system_messages(path, j):
 
 def resolve_model(name):
     if not name:
-        return "qwen4-35b-tw-dpo-v2"
+        return "qwen4-35b-tw-ud35-vl-64k"
     if name in MODEL_ALIASES:
         return MODEL_ALIASES[name]
     stripped = name.split("/")[-1]
@@ -156,6 +163,83 @@ def backend_request(method, path, body=None, headers=None, timeout=600, host=Non
     conn.request(method, path, body=body, headers=hdrs)
     resp = conn.getresponse()
     return conn, resp
+
+
+def parse_preset_rpc_map():
+    """Return {model_id: set(rpc_endpoints)} from models-preset.ini."""
+    global_rpc = set()
+    per_model = {}
+    section = None
+    try:
+        with open(PRESET_FILE, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith(";"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    section = line[1:-1].strip()
+                    if section != "*":
+                        per_model.setdefault(section, None)
+                    continue
+                if "=" in line and section:
+                    k, v = [x.strip() for x in line.split("=", 1)]
+                    if k == "rpc":
+                        eps = {e.strip() for e in v.split(",") if e.strip()}
+                        if section == "*":
+                            global_rpc = eps
+                        else:
+                            per_model[section] = eps
+    except OSError:
+        return {}
+    return {m: (eps if eps is not None else set(global_rpc)) for m, eps in per_model.items()}
+
+
+def ensure_rpc_pool_ready(target_model):
+    """If target_model is not loaded yet, unload any currently loaded/loading model
+    whose RPC endpoint set overlaps target_model's RPC pool (ggml-rpc-server is single-client)."""
+    if not target_model:
+        return
+    try:
+        conn, resp = backend_request("GET", "/v1/models", timeout=5)
+        models = json.loads(resp.read().decode("utf-8")).get("data", [])
+        conn.close()
+    except Exception:
+        return
+
+    status_by_id = {m.get("id"): (m.get("status") or {}).get("value") for m in models}
+    if status_by_id.get(target_model) == "loaded":
+        return
+
+    with POOL_LOCK:
+        try:
+            conn, resp = backend_request("GET", "/v1/models", timeout=5)
+            models = json.loads(resp.read().decode("utf-8")).get("data", [])
+            conn.close()
+        except Exception:
+            return
+        status_by_id = {m.get("id"): (m.get("status") or {}).get("value") for m in models}
+        if status_by_id.get(target_model) in ("loaded", "loading"):
+            return
+        rpc_map = parse_preset_rpc_map()
+        target_rpcs = rpc_map.get(target_model)
+        if not target_rpcs:
+            return
+        for mid, st in status_by_id.items():
+            if mid != target_model and st in ("loaded", "loading"):
+                other_rpcs = rpc_map.get(mid) or set()
+                if target_rpcs & other_rpcs:
+                    sys.stderr.write(f"[proxy] Unloading {mid} to free overlapping RPC pool for {target_model}...\n")
+                    sys.stderr.flush()
+                    try:
+                        uconn, uresp = backend_request(
+                            "POST", "/models/unload?wait=1",
+                            body=json.dumps({"model": mid}).encode("utf-8"),
+                            timeout=60,
+                        )
+                        uresp.read()
+                        uconn.close()
+                    except Exception:
+                        pass
 
 
 class OllamaProxyHandler(BaseHTTPRequestHandler):
@@ -414,6 +498,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
     def _stream_or_json_chat(self, orig_model, oai_req, is_generate=False):
         t0 = time.monotonic()
         stream = oai_req["stream"]
+        ensure_rpc_pool_ready(oai_req.get("model"))
         try:
             conn, resp = backend_request(
                 "POST",
@@ -546,6 +631,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         orig_model = req.get("model", "qwen4b-tw-dpo-v2-q4_k_m")
         inp = req.get("input", req.get("prompt", ""))
         oai_req = {"model": resolve_model(orig_model), "input": inp}
+        ensure_rpc_pool_ready(oai_req["model"])
         conn, resp = backend_request("POST", "/v1/embeddings", body=json.dumps(oai_req).encode("utf-8"))
         raw = resp.read().decode("utf-8", "replace")
         conn.close()
@@ -558,13 +644,15 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
     def _proxy_passthrough(self, port=None, path=None):
         target_path = path or self.path
         body = self._read_body() if self.command in ("POST", "PUT", "PATCH") else None
-        # Rewrite Ollama-style model aliases on OpenAI endpoints too
-        if body and self.path.startswith("/v1/") and "json" in (self.headers.get("Content-Type") or ""):
+        # Rewrite Ollama-style model aliases on OpenAI endpoints & free overlapping RPC pools on model switch
+        if body and (self.path.startswith("/v1/") or self.path.startswith("/models/load")) and "json" in (self.headers.get("Content-Type") or ""):
             try:
                 j = json.loads(body.decode("utf-8"))
                 if isinstance(j, dict):
                     if "model" in j:
                         j["model"] = resolve_model(j["model"])
+                        if port is None:
+                            ensure_rpc_pool_ready(j["model"])
                     normalize_system_messages(target_path, j)
                     body = json.dumps(j).encode("utf-8")
             except Exception:
