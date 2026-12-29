@@ -13,7 +13,9 @@ DASH_PORT="${DASH_PORT:-11500}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-11434}"
 BACKEND_PORT="${BACKEND_PORT:-11435}"
-CTX_SIZE="${CTX_SIZE:-65536}"
+CTX_SIZE="${CTX_SIZE:-131072}"
+KV_CACHE_TYPE="${KV_CACHE_TYPE:-q8_0}"
+CHECKPOINT_MIN_STEP="${CHECKPOINT_MIN_STEP:-256}"
 RPC_DEVICE="${RPC_DEVICE:-CPU}"
 RPC_THREADS="${RPC_THREADS:-auto}"
 REASONING="${REASONING:-off}"
@@ -46,16 +48,38 @@ stop_all() {
   adb forward --remove-all 2>/dev/null || true
 }
 
+host_has_usb_lock() {
+  ps -eo stat,comm 2>/dev/null | grep -qE '^D.*(usb_hub|ipv6_addrconf)'
+}
+
+host_primary_ip() {
+  local ip=""
+  if [ -r /proc/net/fib_trie ]; then
+    ip=$(awk '/\|-- / { cand=$2 } /32 host LOCAL/ && cand !~ /^127\./ && cand !~ /^10\./ && cand != "" { print cand; exit }' /proc/net/fib_trie 2>/dev/null || true)
+  fi
+  echo "${ip:-127.0.0.1}"
+}
+
+port_is_listening() {
+  local hex_port
+  hex_port=$(printf '%04X' "$1")
+  awk -v p=":${hex_port}$" 'NR>1 && $4=="0A" && $2 ~ p { found=1; exit } END { exit !found }' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
 ensure_rndis_ip() {
   local dev="$1"
   local ipaddr
-  ipaddr=$(adb -s "$dev" shell "ip -4 -o addr show rndis0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null | tr -d '\r' || true)
+  ipaddr=$(timeout 3 adb -s "$dev" shell "ip -4 -o addr show rndis0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null | tr -d '\r' || true)
   if [ -z "$ipaddr" ] && [ "$USE_RNDIS" = "1" ]; then
+    if host_has_usb_lock; then
+      echo "[cluster] WARN: Kernel usb_hub_wq/rtnl lock detected; skipping USB RNDIS re-enum on $dev (using adb forward fallback)." >&2
+      return 0
+    fi
     echo "[cluster] Enabling USB RNDIS Ethernet on $dev..." >&2
-    adb -s "$dev" shell "svc usb setFunctions rndis" >/dev/null 2>&1 || true
+    timeout 4 adb -s "$dev" shell "svc usb setFunctions rndis" >/dev/null 2>&1 || true
     for _ in $(seq 1 12); do
       sleep 1
-      ipaddr=$(adb -s "$dev" shell "ip -4 -o addr show rndis0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null | tr -d '\r' || true)
+      ipaddr=$(timeout 3 adb -s "$dev" shell "ip -4 -o addr show rndis0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null | tr -d '\r' || true)
       if [ -n "$ipaddr" ] && ping -c 1 -W 1 "$ipaddr" >/dev/null 2>&1; then
         break
       fi
@@ -142,7 +166,7 @@ generate_presets() {
     if [ "$RPC_DEVICE" = "Vulkan0" ]; then
       pool1_fit="8200,8200,8200"
     else
-      pool1_fit="4200,4200,4200"
+      pool1_fit="${fits[0]},${fits[1]},${fits[2]}"
     fi
   fi
 
@@ -153,6 +177,9 @@ rpc = $rpc_csv
 fit = on
 fit-target = $fit_csv
 ctx-size = $CTX_SIZE
+cache-type-k = $KV_CACHE_TYPE
+cache-type-v = $KV_CACHE_TYPE
+checkpoint-min-step = $CHECKPOINT_MIN_STEP
 parallel = 1
 flash-attn = on
 jinja = true
@@ -257,7 +284,7 @@ PRE
     local gemma26_fit="$pool1_fit"
     if [ "$n_devs" -ge 2 ] && [ "$RPC_DEVICE" != "Vulkan0" ]; then
       gemma26_rpc="${rpcs[0]},${rpcs[1]}"
-      gemma26_fit="3800,3800"
+      gemma26_fit="${fits[0]},${fits[1]}"
     fi
     cat << PRE >> "$PRESET_FILE"
 
@@ -266,6 +293,7 @@ model = $MODELS_DIR/gemma-4-26b-a4b-it/gemma-4-26B-A4B-it-Q4_0.gguf
 mmproj = $MODELS_DIR/gemma-4-26b-a4b-it/mmproj-gemma-4-26B-A4B-it-Q8_0.gguf
 rpc = $gemma26_rpc
 fit-target = $gemma26_fit
+ubatch-size = 128
 PRE
   fi
 
@@ -372,7 +400,10 @@ start_all() {
     dev_threads=$(detect_threads "$dev")
 
     adb -s "$dev" shell "pkill -f '[g]gml-rpc-server' 2>/dev/null || true; am kill-all 2>/dev/null || true" >/dev/null 2>&1 || true
-    sleep 1
+    for _ in $(seq 1 10); do
+      adb -s "$dev" shell "pgrep -f '[g]gml-rpc-server'" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
 
     local dev_fit
     dev_fit=$(calc_device_fit_target "$dev")
@@ -470,10 +501,10 @@ except Exception:
   fi
 
   sleep 1
-  if ss -tln | grep -q ":$PORT "; then
+  if port_is_listening "$PORT"; then
     local lan_ip
-    lan_ip=$(hostname -I | awk '{print $1}')
-    echo "[cluster] Ready! Ollama & OpenAI API + Web UI: http://${lan_ip}:${PORT} (backend=$RPC_DEVICE, threads=$RPC_THREADS)"
+    lan_ip=$(host_primary_ip)
+    echo "[cluster] Ready! Ollama & OpenAI API + Web UI: http://${lan_ip}:${PORT} (backend=$RPC_DEVICE, threads=$RPC_THREADS, ctx=$CTX_SIZE, kv=$KV_CACHE_TYPE)"
     echo "[cluster] Dashboard: http://${lan_ip}:${DASH_PORT}/  (or http://${lan_ip}:${PORT}/dashboard/)"
   else
     echo "[cluster] ERROR: proxy failed to listen on port $PORT." >&2
@@ -487,7 +518,20 @@ status_all() {
   echo "=== ADB Devices ==="
   adb devices -l
   echo "=== USB RNDIS Interfaces ==="
-  ip -br addr | grep -E "enx|usb" || echo "  (none)"
+  python3 -c '
+out = []
+try:
+    with open("/proc/net/route") as f:
+        next(f, None)
+        for line in f:
+            p = line.split()
+            if len(p) >= 8 and (p[0].startswith("enx") or p[0].startswith("usb")) and p[2] == "00000000":
+                d = int(p[1], 16)
+                out.append(f"  {p[0]} ({d&255}.{(d>>8)&255}.{(d>>16)&255}.0/24)")
+except Exception:
+    pass
+print("\n".join(out) if out else "  (none)")
+'
   echo "=== Phone RPC Processes ==="
   for dev in $(adb devices | awk 'NR>1 && $2=="device" {print $1}'); do
     if timeout 3 adb -s "$dev" shell "echo ok" >/dev/null 2>&1; then
@@ -501,7 +545,11 @@ status_all() {
   done
   echo "=== Host Processes ==="
   pgrep -af "ollama-proxy.py|llama-server|dashboard.py" || echo "  STOPPED"
-  ss -tlnp | grep -E ":$PORT |:$BACKEND_PORT |:$DASH_PORT " || true
+  for p in "$PORT" "$BACKEND_PORT" "$DASH_PORT"; do
+    if port_is_listening "$p"; then
+      echo "  tcp :$p LISTENING"
+    fi
+  done
   echo "=== Available Models ==="
   curl -s "http://127.0.0.1:$BACKEND_PORT/v1/models" 2>/dev/null | python3 -c "
 import sys, json

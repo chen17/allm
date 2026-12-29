@@ -203,11 +203,20 @@ class Collector:
         }
 
     def host_ifaces(self):
+        """Map /24 subnet prefix (e.g. '10.x.y') -> host interface via /proc/net/route.
+        Avoids spawning `ip addr` which acquires kernel rtnl_lock and blocks in D-state if a USB RNDIS link hangs."""
         out = {}
-        for line in sh(["ip", "-4", "-o", "addr"]).splitlines():
-            m = re.search(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+)\.\d+/24", line)
-            if m:
-                out[m.group(2)] = m.group(1)
+        try:
+            with open("/proc/net/route", "r", encoding="utf-8", errors="replace") as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 8 and parts[2] == "00000000" and parts[7].upper() == "00FFFFFF":
+                        d = int(parts[1], 16)
+                        prefix = f"{d & 0xff}.{(d >> 8) & 0xff}.{(d >> 16) & 0xff}"
+                        out[prefix] = parts[0]
+        except Exception:
+            pass
         return out
 
     def net_rate(self, iface):

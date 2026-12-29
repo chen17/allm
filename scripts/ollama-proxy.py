@@ -33,6 +33,8 @@ PRESET_FILE = os.environ.get("PRESET_FILE", os.path.join(os.path.dirname(MODELS_
 MODEL_ALIASES = {
     "qwen4-35b-tw-ud35-vl-64k": "qwen4-35b-tw-ud35-vl-64k",
     "qwen4-35b-tw-ud35-vl-64k:latest": "qwen4-35b-tw-ud35-vl-64k",
+    "qwen4-35b-tw-ud35-vl-128k": "qwen4-35b-tw-ud35-vl-64k",
+    "qwen4-35b-tw-ud35-vl-128k:latest": "qwen4-35b-tw-ud35-vl-64k",
     "qwen4-35b-tw-ud35-vl": "qwen4-35b-tw-ud35-vl-64k",
     "qwen4-35b-tw-ud35-vl:latest": "qwen4-35b-tw-ud35-vl-64k",
     "gemma-4-26b-a4b-it": "gemma-4-26b-a4b-it",
@@ -172,6 +174,36 @@ def backend_request(method, path, body=None, headers=None, timeout=600, host=Non
     conn.request(method, path, body=body, headers=hdrs)
     resp = conn.getresponse()
     return conn, resp
+
+
+def parse_preset_ctx_map(default_ctx=131072):
+    """Return {model_id: int(ctx_size)} from models-preset.ini."""
+    global_ctx = default_ctx
+    per_model = {}
+    section = None
+    try:
+        with open(PRESET_FILE, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith(";"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    section = line[1:-1].strip()
+                    continue
+                if "=" in line and section:
+                    k, v = [x.strip() for x in line.split("=", 1)]
+                    if k == "ctx-size":
+                        try:
+                            val = int(v)
+                            if section == "*":
+                                global_ctx = val
+                            else:
+                                per_model[section] = val
+                        except ValueError:
+                            pass
+    except OSError:
+        pass
+    return global_ctx, per_model
 
 
 def parse_preset_rpc_map():
@@ -435,12 +467,14 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
     def _handle_api_show(self):
         body = self._read_body()
         req = json.loads(body.decode("utf-8")) if body else {}
-        name = req.get("model") or req.get("name") or "qwen4-35b-tw-dpo-v2:latest"
+        name = req.get("model") or req.get("name") or "qwen4-35b-tw-ud35-vl-64k:latest"
         bid = resolve_model(name)
         meta = next((c for c in OLLAMA_CATALOG if c[1] == bid), (name, bid, "unknown", "unknown", "qwen"))
+        global_ctx, per_ctx = parse_preset_ctx_map()
+        ctx_len = per_ctx.get(bid, global_ctx)
         self._send_json(200, {
             "modelfile": f"FROM {bid}.gguf\n",
-            "parameters": "num_ctx 8192\n",
+            "parameters": f"num_ctx {ctx_len}\n",
             "template": "{{ .Prompt }}",
             "details": {
                 "parent_model": "",
@@ -452,7 +486,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             },
             "model_info": {
                 "general.architecture": meta[4],
-                f"{meta[4]}.context_length": 8192,
+                f"{meta[4]}.context_length": ctx_len,
             },
             "capabilities": ["completion", "tools", "thinking"],
         })

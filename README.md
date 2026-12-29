@@ -71,8 +71,8 @@ All measurements collected end-to-end against `llama-server` (`b13743`) across t
 | **`qwen4-35b-tw-dpo-v2`** | 3 phones, USB RNDIS, **Oryon CPU `-t 6` + `-fa on`** (`32K ctx`) | **`10.78–35.02 tok/s`** | **`5.84–7.28 tok/s`** | **12–16×** prefill, **5–6×** gen vs initial |
 | **`qwen4-35b-tw-dpo-v2`** | Same + **built-in MTP speculative decoding** (`draft-mtp`, `n-max 1`) | `9.77 tok/s` | **`7.27 tok/s`** (live) | +11% vs same config without MTP |
 | **`qwen4-35b-tw-dpo-v2`** | Same + **KleidiAI + ARM `I8MM` RPC Weight Repack** | **`47.38 tok/s`** (`pp64`) | **`7.28 tok/s`** | **+37%** prefill, 485 tensors repacked |
-| **`qwen4-35b-tw-ud35-vl-64k`** (34.1 GB `UD-Q4_K_XL` + VL) | 3 phones, **KleidiAI + `I8MM` Repack + MTP** (`64K ctx`, `parallel=1`) | **`35.01 tok/s`** (`pp561`) | **`7.38 tok/s`** (live) | Multimodal + 64K ctx, 548 tensors repacked |
-| **`gemma-4-26b-a4b-it`** (13.6 GB QAT `Q4_0` MoE + VL) | **2 phones (`RPC0,RPC1` `SM8750`)**, **KleidiAI + `I8MM` Repack** (`64K ctx`) | **`73.73–77.11 tok/s`** (`pp256`) | **`10.41–10.53 tok/s`** | **+41% faster** decode & **2.2×** prefill vs 35B, only 2 phones! (3 phones: `9.71`; ext MTP: `6.40`) |
+| **`qwen4-35b-tw-ud35-vl-64k`** (34.1 GB `UD-Q4_K_XL` + VL) | 3 phones, **KleidiAI + `I8MM` Repack + MTP + `Q8_0` KV** (`128K ctx`, `cms=256`) | **`35.01 tok/s`** (`pp561`) | **`7.38 tok/s`** (live) | **2× context (`128K`)**, **2.16× faster** edit/rollback TTFT (`18.5s → 8.5s`) |
+| **`gemma-4-26b-a4b-it`** (13.6 GB QAT `Q4_0` MoE + VL) | **2 phones (`RPC0,RPC1` `SM8750`)**, **KleidiAI + `Q8_0` KV + `ub=128`** (`128K ctx`) | **`72.79–77.11 tok/s`** (`pp1024`) | **`10.41–10.53 tok/s`** (`7.79` @ 3.3K) | **+30% faster** 3.3K-ctx decode (`5.90 → 7.68`), **+8–10%** 3.3K prefill (`ub=128`), `128K` ctx |
 | **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 phone (`RPC0` `SM8750`)**, **KleidiAI `I8MM` Repack** (`-t 6`) | **`244.02–274.82 tok/s`** (`pp256`) | **`24.87 tok/s`** | 100% `CPU_KLEIDIAI` (275 tensors repacked) |
 | **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 tablet (`RPC5` `SM8250` S865+)**, **KleidiAI `DotProd` Repack** (`-t 4`) | **`103.18 tok/s`** (`pp64`) | **`8.10 tok/s`** | **4.18×** prefill & **+53%** gen vs `Q4_K_M` on same 2020 tablet (Pool 4 resident) |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** (2.7 GB Dense) | 2 phones, `adb forward`, Vulkan | `2.33 tok/s` | `3.44 tok/s` | Cross-phone split overhead |
@@ -140,7 +140,7 @@ Disables non-essential Samsung/Google background packages (`pm disable-user --us
 
 ### 3. Start / Manage the Cluster
 ```bash
-# Default: Oryon CPU (-d CPU -t 6), USB RNDIS direct TCP, 32K ctx, No-Think
+# Default: ARM CPU (-d CPU, auto big-core threads), USB RNDIS TCP, 128K ctx, Q8_0 KV, No-Think
 ~/llama-rpc/cluster.sh start
 
 # Check status & connected phones
@@ -152,7 +152,8 @@ Disables non-essential Samsung/Google background packages (`pm disable-user --us
 # Override options on the fly:
 REASONING=on ~/llama-rpc/cluster.sh restart          # Re-enable thinking globally
 RPC_DEVICE=Vulkan0 ~/llama-rpc/cluster.sh restart    # Switch back to Adreno 830 Vulkan
-CTX_SIZE=16384 ~/llama-rpc/cluster.sh restart        # Adjust context window
+CTX_SIZE=65536 ~/llama-rpc/cluster.sh restart        # Adjust context window (default: 131072)
+KV_CACHE_TYPE=f16 ~/llama-rpc/cluster.sh restart     # Override KV cache type (default: q8_0)
 USE_RNDIS=0 ~/llama-rpc/cluster.sh restart           # Force adb forward fallback
 ```
 
@@ -192,8 +193,8 @@ The browser page also stops fetching while its tab is hidden. Measured on 3 phon
   model = "qwen4-35b-tw-ud35-vl-64k"
   model_provider = "allm"
   model_reasoning_effort = "none"
-  model_context_window = 65536
-  model_auto_compact_token_limit = 50000
+  model_context_window = 131072
+  model_auto_compact_token_limit = 100000
 
   [model_providers.allm]
   name = "Android LLM"
@@ -211,7 +212,7 @@ The browser page also stops fetching while its tab is hidden. Measured on 3 phon
 
 ## Repository Contents
 
-- [`scripts/cluster.sh`](scripts/cluster.sh) — Auto-discovers ADB phones, enables direct USB RNDIS networking, deploys/starts `ggml-rpc-server`, generates per-model `models-preset.ini` (`parallel=1`, `64K` ctx), and manages `llama-server` + `ollama-proxy.py`.
+- [`scripts/cluster.sh`](scripts/cluster.sh) — Auto-discovers ADB phones, enables direct USB RNDIS networking (with automatic `adb forward` fallback if kernel USB/RTNL locks occur), deploys/starts `ggml-rpc-server`, generates per-model `models-preset.ini` (`parallel=1`, `128K` ctx, `q8_0` KV cache, `checkpoint-min-step=256`), and manages `llama-server` + `ollama-proxy.py`.
 - [`scripts/ollama-proxy.py`](scripts/ollama-proxy.py) — Zero-dependency dual-protocol reverse proxy translating Ollama native endpoints (`/api/tags`, `/api/chat`, `/api/generate`, `/api/show`, `/api/ps`, `/api/version`) while transparently passing `/v1/*` (with `/v1/responses` system-message normalization, immediate `read1` streaming, and 15 s SSE keepalives) and the Web UI to `llama-server`.
 - [`scripts/dashboard.py`](scripts/dashboard.py) — Live web dashboard for phones, models, requests and host load.
 - [`scripts/allm-mcp.py`](scripts/allm-mcp.py) — Zero-dependency MCP stdio server (`allm_chat`, `allm_models`) for Antigravity CLI and other MCP clients.

@@ -224,4 +224,54 @@ Because Google's official Gemma 4 QAT GGUFs (`ggml-org/gemma-4-*-it-GGUF`) use *
 | **`gemma-4-e2b-it` (`Q4_0` + `mmproj`)** | 1× `SM8250` (`RPC5`, `-t 4`, Pool 4 resident) | **`103.18 tok/s`** (`pp64`) | **`8.10 tok/s`** (`7.06` w/ MTP) | **4.18×** faster prefill & **+53%** faster decode than 4B `Q4_K_M` (`24.71` / `5.28`) on 2020 Snapdragon 865+ |
 | **`gemma-4-26b-a4b-it` (`Q4_0` MoE + `mmproj`)** | **2× `SM8750` (`RPC0,RPC1`)** | **`73.73` / `77.11 tok/s`** | **`10.53 tok/s`** (`10.41` live HTTP) | **Best 26B-A4B config** (265 tensors repacked; leaves `RPC2` free!) |
 | **`gemma-4-26b-a4b-it` (`Q4_0` MoE)** | 3× `SM8750` (`RPC0,RPC1,RPC2`) | `68.77` / `75.80 tok/s` | `9.71 tok/s` | Extra USB RNDIS hop makes 3 phones 8% slower than 2 phones |
-| **`gemma-4-26b-a4b-it` + External MTP (`Q8_0`)** | 2× `SM8750` (`draft-mtp`, `n-max 1`) | `28.12 tok/s` (`pp41`) | `6.40 tok/s` (51.6% accept) | Separate 441 MB `gemma4-assistant` `Q8_0` 262K-vocab head adds extra RPC pass → disabled |
+| **`gemma-4-26b-a4b-it + External MTP (`Q8_0`)`** | 2× `SM8750` (`draft-mtp`, `n-max 1`) | `28.12 tok/s` (`pp41`) | `6.40 tok/s` (51.6% accept) | Separate 441 MB `gemma4-assistant` `Q8_0` 262K-vocab head adds extra RPC pass → disabled |
+
+---
+
+## 10. Long-Context & Multi-Turn Agent Parameter A/B Tuning (`128K` + `Q8_0` KV, `ubatch`, Checkpoints & MTP Gate)
+
+Following a disciplined keep-only-verified-speedups methodology (benchmarking each parameter group independently and reverting regressions), four runtime tuning axes were evaluated across `gemma-4-26b-a4b-it` (`2× SM8750`) and `qwen4-35b-tw-ud35-vl` (`Qwen4-35B-A3B` across 3 ARMv9 `I8MM` nodes, 0 layers on host CPU):
+
+### 10.1 Micro-Batch Size (`--ubatch-size` / `-ub`): L2 Cache Working Set vs. RPC Hop Count
+
+`llama-bench` (`-b 2048 -fa on`, `2× SM8750`) and live `llama-server` (`3.3K` / `1.9K` token prompts):
+
+| Model & Topology | `ubatch = 128` | `ubatch = 256` | `ubatch = 512` (Default) | `ubatch = 1024` | `ubatch = 2048` | Decision |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`gemma-4-26b-a4b-it` (`2× SM8750`)** `pp1024` | **`72.79 tok/s`** | `66.71 tok/s` | `60.60–71.33 tok/s` | `54.89 tok/s` (−23%) | `51.67 tok/s` (−28%) | **Set `ubatch-size = 128`** (+8–10% faster warm 2.1K–3.3K prefill: `58.22` vs `53.87 tok/s`) |
+| **`gemma-4-26b-a4b-it` (`2× SM8750`)** `pp2048` | — | — | **`68.99 tok/s`** | `59.14 tok/s` (−14%) | `45.12 tok/s` (−35%) | Reject `1024` / `2048` |
+| **`qwen4-35b-tw-ud35-vl` (`3× ARMv9`)** `pp1867` | `26.74 tok/s` | `26.95 tok/s` | **`28.01 tok/s`** | — | — | **Keep `ubatch-size = 512`** |
+
+**Why**:
+- Raising `ubatch` above `512` (`1024`–`2048` tokens = `11–22 MiB` activation tiles) spills out of `SM8750`'s **12 MB shared L2 cache** into LPDDR5X, causing a **14%–35% prefill slowdown**.
+- On 2-phone `gemma-4-26b-a4b-it` (`Q4_0` `CPU_KLEIDIAI`), shrinking `ubatch` to **`128`** (`1.4 MiB` tile) maximizes L2 residency and boosts sustained 2.1K–3.3K prefill by **+8.1% to +10.0%**. Across 3 devices (`qwen4-35b`), the extra cross-device RPC round-trips at `ubatch = 128` slightly outweigh the L2 gain, so `512` remains optimal.
+
+### 10.2 KV Cache Quantization (`f16` vs. `q8_0` vs. `q4_0`) + `128K` (`131,072`) Context Window
+
+| Model | Config | `pp512 @ d2048` | `tg32 @ d2048` | Live `3.3K`-ctx Decode (`tg`) | Max Context & Memory Impact | Decision |
+| :--- | :--- | :---: | :---: | :---: | :--- | :--- |
+| **`gemma-4-26b-a4b-it`** | `f16` KV, `64K` ctx | `50.64 tok/s` | `7.25 tok/s` | `5.90–6.39 tok/s` | `65,536` (`1.0×` KV RAM) | Baseline |
+| **`gemma-4-26b-a4b-it`** | **`q8_0` KV, `128K` ctx** | `45.41 tok/s` | **`7.69 tok/s` (+6.1%)** | **`7.40–7.68 tok/s` (+16% to +30%)** | **`131,072` (~47% less KV RAM/tok)** | **Enabled globally** |
+| **`gemma-4-26b-a4b-it`** | `q4_0` KV, `64K` ctx | `45.20 tok/s` | `7.67 tok/s` | — | 4-bit NEON unpack overhead, lower precision | **Rejected** (keep `q8_0`) |
+| **`qwen4-35b-tw-ud35-vl`** | **`q8_0` KV, `128K` ctx** | — | — | **`5.76–5.84 tok/s`** (+6% vs `5.48`) | **`131,072` (`1.33 GiB` total KV across 3 nodes, load `144s → 106s`)** | **Enabled globally** |
+
+**Why**: Because `Qwen4-35B-A3B` has only 10 full GQA layers (with 30 O(1)-memory Gated DeltaNet recurrent layers), `q8_0` KV cache holds a full **`128K` (`131,072`) context window** in just **`1.33 GiB`** across 3 devices (~`450 MiB`/device — almost identical RAM to `64K` at `f16`!), while accelerating long-context attention decode by **+6% to +30%**. Going further to `q4_0` gives zero additional speedup (`7.69 → 7.67 tok/s`) due to 4-bit unpacking overhead on ARM NEON, so `q4_0` was discarded in favor of near-lossless `q8_0`.
+
+### 10.3 Multi-Turn Context Checkpoints (`--checkpoint-min-step`), KV Shifting & Host Slot Cache
+
+| Experiment (`Qwen4-35B-TW-UD35-VL` & `Gemma-4-26B-A4B`) | Measured Impact | Decision |
+| :--- | :--- | :--- |
+| **`--checkpoint-min-step 256`** (vs. default `8192`) on Agent/WebUI edit & rollback (`~1.9K` prompt) | Cached prefix jumped `1364 → 1748` tokens; Turn-2 rollback TTFT dropped **`18.50 s → 8.55 s` (2.16× faster, −53.8%)**, zero Turn-1 penalty | **Enabled (`checkpoint-min-step = 256`)** |
+| `--checkpoint-min-step 0` (unlimited checkpoint frequency) | Ring buffer (`32` max checkpoints) evicted earlier checkpoints (`cache_n = 1620`, TTFT `10.77 s` vs `8.55 s` @ `256`) | **Rejected** (`256` wins) |
+| `--cache-reuse 256` (KV RoPE shifting on mutated early headers) | No-op (`cache_n = 1`) on hybrid Gated DeltaNet (`Qwen4`) and rolling SWA (`Gemma 4`) models because recurrent/SWA states cannot shift arbitrary interior positions | **Omitted** (not applicable to DeltaNet/SWA) |
+| `--cache-ram 0` (disabling 8 GiB host idle-slot cache) | Did not speed up new-session Turn-3 (`51.81` vs `56.97 tok/s` with default `8192`) and loses multi-session restoration | **Reverted** (keep default `8192`) |
+
+### 10.4 Built-in MTP Draft Confidence Gate (`--spec-draft-p-min` on `Qwen4-35B-TW-UD35-VL`)
+
+| `--spec-draft-p-min` | Draft Acceptance (`accepted / drafted`) | Net `140`-Token Decode (`tg`) | Decision |
+| :---: | :---: | :---: | :--- |
+| **`0.00` (Default)** | `60 / 79` (`75.9%`) | **`5.42 tok/s`** (`adb forward`; `7.38 tok/s` on 3× `SM8750` RNDIS) | **Keep `0.00` default** |
+| `0.50` | `59 / 71` (`83.1%`) | `5.12 tok/s` (**−5.5%**) | **Reverted** |
+| `0.75` | `57 / 64` (`89.1%`) | `5.05 tok/s` (**−6.8%**) | **Reverted** |
+
+**Why**: Because `Qwen4-35B`'s built-in MTP head already achieves **~76% unconditional greedy acceptance** at `n-max = 1`, gating draft verification on softmax probability (`0.50` / `0.75`) discards valid argmax matches (`60 → 57` accepted bonus tokens), reducing overall token generation throughput.
