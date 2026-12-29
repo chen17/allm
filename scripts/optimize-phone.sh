@@ -69,6 +69,11 @@ CANDIDATES=(
   com.samsung.android.beaconmanager
   com.samsung.android.knox.analytics.uploader
   com.samsung.android.aircommandmanager
+  com.samsung.android.service.aircommand
+  com.samsung.android.oneconnect
+  com.samsung.android.app.notes
+  com.samsung.android.app.contacts
+  com.samsung.android.messaging
   com.sec.android.app.samsungapps
   com.samsung.android.app.watchmanagerstub
   com.samsung.android.app.tips
