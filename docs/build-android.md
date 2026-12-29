@@ -53,12 +53,13 @@ curl -L --fail -o android-ndk-r29-linux.zip \
 unzip -q android-ndk-r29-linux.zip
 ```
 
-### Apply Qualcomm Adreno 830 Vulkan MMVQ Patch
+### Apply Patches (Qualcomm Adreno 830 Vulkan MMVQ + Server-Side RPC KleidiAI/`I8MM` Repack)
 ```bash
 git -C llama.cpp apply /path/to/allm/patches/vulkan-qualcomm-mmvq.patch
+git -C llama.cpp apply /path/to/allm/patches/rpc-kleidiai-repack.patch
 ```
 
-### Build Vulkan + RPC Server (`ggml-rpc-server`, `libggml-vulkan.so`)
+### Build KleidiAI + `I8MM` Repack + Vulkan + RPC Server (`ggml-rpc-server`, `libggml-cpu.so`, `libggml-rpc.so`, `libggml-vulkan.so`)
 ```bash
 NDK="$PWD/android-ndk-r29"
 VK_INC="$PWD/Vulkan-Headers/include"
@@ -74,6 +75,8 @@ cmake -S llama.cpp -B build-android-vk -G Ninja \
   -DGGML_OPENMP=OFF \
   -DGGML_NATIVE=OFF \
   -DGGML_BACKEND_DL=ON \
+  -DGGML_CPU_KLEIDIAI=ON \
+  -DGGML_CPU_REPACK=ON \
   -DGGML_CPU_ARM_ARCH="armv8.7-a+fp16+fp16fml+dotprod+i8mm+bf16" \
   -DLLAMA_OPENSSL=OFF \
   -DLLAMA_BUILD_TESTS=OFF \

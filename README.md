@@ -49,9 +49,15 @@ All measurements collected end-to-end against `llama-server` (`b13743`) across t
 | **`qwen4-35b-tw-dpo-v2`** | 3 phones, USB RNDIS, Vulkan (`32K ctx`) | `2.18 tok/s` | `4.55–6.31 tok/s` | 32K ctx, ~7.5 GB/phone |
 | **`qwen4-35b-tw-dpo-v2`** | 3 phones, USB RNDIS, **Oryon CPU `-t 6` + `-fa on`** (`32K ctx`) | **`10.78–35.02 tok/s`** | **`5.84–7.28 tok/s`** | **12–16×** prefill, **5–6×** gen vs initial |
 | **`qwen4-35b-tw-dpo-v2`** | Same + **built-in MTP speculative decoding** (`draft-mtp`, `n-max 1`) | `9.77 tok/s` | **`7.27 tok/s`** (live) | +11% vs same config without MTP |
+| **`qwen4-35b-tw-dpo-v2`** | Same + **KleidiAI + ARM `I8MM` RPC Weight Repack** | **`47.38 tok/s`** (`pp64`) | **`7.28 tok/s`** | **+37%** prefill, 485 tensors repacked |
+| **`qwen4-35b-tw-ud35-vl-64k`** (34.1 GB `UD-Q4_K_XL` + VL) | 3 phones, **KleidiAI + `I8MM` Repack + MTP** (`64K ctx`, `parallel=1`) | **`35.01 tok/s`** (`pp561`) | **`7.38 tok/s`** (live) | Multimodal + 64K ctx, 548 tensors repacked |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** (2.7 GB Dense) | 2 phones, `adb forward`, Vulkan | `2.33 tok/s` | `3.44 tok/s` | Cross-phone split overhead |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | 2 phones, USB RNDIS, Vulkan | `3.61 tok/s` | `3.88 tok/s` | |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 phone pinned (`RPC0`)**, USB RNDIS, **Oryon CPU `-t 6`** | **`21.57–54.92 tok/s`** | **`15.86 tok/s`** | **4.6×** gen (faster than host 8600G CPU!) |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** | Same + **ARM `I8MM` RPC Weight Repack** (`SM8750`, `-t 6`) | **`81.39 tok/s`** (`pp64`) | **`16.97 tok/s`** | **+89%** prefill, **+45%** gen vs un-repacked |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 device (`MT6991` Dimensity 9400+)**, **ARM `I8MM` RPC Repack** (`-t 6`) | **`54.59 tok/s`** (`pp64`) | **`11.49 tok/s`** | **4.28×** faster prefill & **+17%** gen vs Mali-G925 Vulkan (`12.75`/`9.80`) |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 device (`SM8550` Snapdragon 8 Gen 2)**, **ARM `I8MM` RPC Repack** (`-t 5`) | **`43.14 tok/s`** (`pp64`) | **`8.60 tok/s`** | 5 big cores (`1×X3 + 4×A715/A710`) > `-t 6` (`37.63`/`8.14`) |
+| **`qwen4b-tw-dpo-v2-q8_0`** (4.5 GB Dense) | **1 phone pinned (`RPC0`, `SM8750`)**, **KleidiAI `I8MM` RPC Repack** | **`198.56 tok/s`** (`pp64`) | **`11.57–12.22 tok/s`** | **4.48×** prefill (`44.36 → 198.56 tok/s`) |
 
 ### 2. Think ON vs. No-Think (`reasoning = off`) Comparison
 
@@ -156,16 +162,37 @@ The browser page also stops fetching while its tab is hidden. Measured on 3 phon
 - **Browser Web UI**: `http://<HOST_IP>:11434`
 - **Page Assist / Ollama Clients**: Ollama URL = `http://<HOST_IP>:11434` (no `/v1`)
 - **OpenAI-Compatible Clients**: Base URL = `http://<HOST_IP>:11434/v1`, API Key = `none`
+- **Codex CLI (`v0.180.0+`)**: Save `~/.codex/allm.config.toml` and run `codex -p allm`:
+  ```toml
+  model = "qwen4-35b-tw-ud35-vl-64k"
+  model_provider = "allm"
+  model_reasoning_effort = "none"
+  model_context_window = 65536
+  model_auto_compact_token_limit = 50000
+
+  [model_providers.allm]
+  name = "Android LLM"
+  base_url = "http://<HOST_IP>:11434/v1"
+  wire_api = "responses"
+  stream_idle_timeout_ms = 900000
+  stream_max_retries = 1
+  ```
+- **Antigravity CLI (`agy`) via MCP**:
+  ```bash
+  agy mcp add --env ALLM_BASE_URL=http://<HOST_IP>:11434/v1 allm /path/to/allm/scripts/allm-mcp.py
+  ```
 
 ---
 
 ## Repository Contents
 
-- [`scripts/cluster.sh`](scripts/cluster.sh) — Auto-discovers ADB phones, enables direct USB RNDIS networking, deploys/starts `ggml-rpc-server`, generates per-model `models-preset.ini`, and manages `llama-server` + `ollama-proxy.py`.
-- [`scripts/ollama-proxy.py`](scripts/ollama-proxy.py) — Zero-dependency dual-protocol reverse proxy translating Ollama native endpoints (`/api/tags`, `/api/chat`, `/api/generate`, `/api/show`, `/api/ps`, `/api/version`) while transparently passing `/v1/*` and the Web UI to `llama-server`.
+- [`scripts/cluster.sh`](scripts/cluster.sh) — Auto-discovers ADB phones, enables direct USB RNDIS networking, deploys/starts `ggml-rpc-server`, generates per-model `models-preset.ini` (`parallel=1`, `64K` ctx), and manages `llama-server` + `ollama-proxy.py`.
+- [`scripts/ollama-proxy.py`](scripts/ollama-proxy.py) — Zero-dependency dual-protocol reverse proxy translating Ollama native endpoints (`/api/tags`, `/api/chat`, `/api/generate`, `/api/show`, `/api/ps`, `/api/version`) while transparently passing `/v1/*` (with `/v1/responses` system-message normalization, immediate `read1` streaming, and 15 s SSE keepalives) and the Web UI to `llama-server`.
 - [`scripts/dashboard.py`](scripts/dashboard.py) — Live web dashboard for phones, models, requests and host load.
+- [`scripts/allm-mcp.py`](scripts/allm-mcp.py) — Zero-dependency MCP stdio server (`allm_chat`, `allm_models`) for Antigravity CLI and other MCP clients.
 - [`scripts/optimize-phone.sh`](scripts/optimize-phone.sh) / [`scripts/restore-phone.sh`](scripts/restore-phone.sh) — Reversible non-root Android debloat & restore scripts.
 - [`bench/spec_bench.py`](bench/spec_bench.py) — Starts a temporary `llama-server` per config and measures prefill/decode speed and draft acceptance (used for the speculative decoding experiments).
+- [`patches/rpc-kleidiai-repack.patch`](patches/rpc-kleidiai-repack.patch) — Server-side lazy weight repacking in `ggml-rpc.cpp` enabling ARM KleidiAI (`I8MM`) and `CPU_REPACK` (`I8MM` 8×8/4×8, including 3D `MUL_MAT_ID` MoE experts) over RPC without heap corruption or wire-protocol changes.
 - [`patches/vulkan-qualcomm-mmvq.patch`](patches/vulkan-qualcomm-mmvq.patch) — 1-line `ggml-vulkan.cpp` patch enabling Qualcomm `int dot` MMVQ to avoid Adreno 830 `mul_mat_vec_q4_k` pipeline creation failures.
 - [`docs/research-and-benchmarks.md`](docs/research-and-benchmarks.md) — Full debugging & performance engineering report (OpenCL vs Vulkan vs Oryon CPU profiling, USB/PCIe analysis, Android 16 vs 17 comparison, MoE vs Dense findings).
 - [`docs/build-android.md`](docs/build-android.md) — Step-by-step NDK r29 cross-compilation and Ubuntu host setup commands.

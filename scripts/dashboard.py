@@ -44,8 +44,10 @@ if [ -n "$p" ]; then
   echo "rss=$(grep VmRSS /proc/$p/status | tr -dc 0-9)"
   echo "rpc_cmd=$(tr '\0' ' ' < /proc/$p/cmdline)"
 fi
-echo "gpu_busy=$(tr -dc 0-9 < /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage)"
-echo "gpu_freq=$(cat /sys/class/kgsl/kgsl-3d0/devfreq/cur_freq /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq /sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq 2>/dev/null | tr '\n' ' ')"
+echo "gpu_busy=$(tr -dc 0-9 < /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null)"
+echo "gpu_hz=$(cat /sys/class/kgsl/kgsl-3d0/devfreq/cur_freq 2>/dev/null)"
+echo "cpu_perf_khz=$(cat /sys/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq 2>/dev/null)"
+echo "cpu_prime_khz=$(cat /sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq 2>/dev/null)"
 """
 
 # Slow tier (every SLOW_S): temperatures from pre-discovered zones, battery (binder call), RNDIS IP.
@@ -171,7 +173,6 @@ class Collector:
             if prev and total > prev[0]:
                 cpu_pct = round(100.0 * (1 - (idle - prev[1]) / (total - prev[0])), 1)
             self.prev_cpu[serial] = (total, idle)
-        freqs = (kv.get("gpu_freq", "").split() + ["0", "0", "0"])[:3]
         tc = [to_int(x) / 1000 for x in slow.get("tc", "").split() if to_int(x) > 0]
         tg = [to_int(x) / 1000 for x in slow.get("tg", "").split() if to_int(x) > 0]
         rpc_cmd = kv.get("rpc_cmd", "")
@@ -189,9 +190,9 @@ class Collector:
             "rpc_device": dev.group(1) if dev else None,
             "rpc_threads": int(thr.group(1)) if thr else None,
             "gpu_busy": to_int(kv.get("gpu_busy"), None) if kv.get("gpu_busy") else None,
-            "gpu_mhz": to_int(freqs[0]) // 1_000_000,
-            "f_perf_mhz": to_int(freqs[1]) // 1000,
-            "f_prime_mhz": to_int(freqs[2]) // 1000,
+            "gpu_mhz": to_int(kv.get("gpu_hz")) // 1_000_000,
+            "f_perf_mhz": to_int(kv.get("cpu_perf_khz")) // 1000,
+            "f_prime_mhz": to_int(kv.get("cpu_prime_khz")) // 1000,
             "cpu_temp": round(max(tc), 1) if tc else None,
             "gpu_temp": round(max(tg), 1) if tg else None,
             "battery": to_int(slow.get("level"), None),

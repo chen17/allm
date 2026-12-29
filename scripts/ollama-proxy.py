@@ -580,13 +580,14 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             fwd_headers["Content-Length"] = str(len(body))
 
         try:
-            conn, resp = backend_request(self.command, target_path, body=body, headers=fwd_headers, timeout=600, port=port)
+            conn, resp = backend_request(self.command, target_path, body=body, headers=fwd_headers, timeout=900, port=port)
         except Exception as e:
             return self._send_json(502, {"error": f"Backend unreachable: {e}"})
 
         self.send_response(resp.status, resp.reason)
         is_chunked = False
         has_cors = False
+        is_sse = "text/event-stream" in (resp.getheader("Content-Type") or "").lower()
         for k, v in resp.getheaders():
             lk = k.lower()
             if lk in ("connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "upgrade"):
@@ -600,20 +601,37 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             self._send_cors_headers()
         self.end_headers()
 
+        def _write_chunk(data: bytes):
+            if is_chunked:
+                self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+            else:
+                self.wfile.write(data)
+            self.wfile.flush()
+
+        if is_sse and conn.sock is not None:
+            conn.sock.settimeout(15.0)
+
         try:
+            idle_waits = 0
             while True:
-                chunk = resp.read(8192)
+                try:
+                    chunk = resp.read1(8192)
+                    idle_waits = 0
+                except TimeoutError:
+                    if not is_sse:
+                        raise
+                    idle_waits += 1
+                    if idle_waits > 60:  # 15 min max
+                        break
+                    _write_chunk(b": keepalive\n\n")
+                    continue
                 if not chunk:
                     break
-                if is_chunked:
-                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
-                else:
-                    self.wfile.write(chunk)
-                self.wfile.flush()
+                _write_chunk(chunk)
             if is_chunked:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
             conn.close()

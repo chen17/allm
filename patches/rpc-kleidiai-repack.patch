@@ -1,0 +1,339 @@
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 3b110be..088a9ed 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -1715,6 +1715,260 @@ private:
+     // SET_TENSOR data is received in chunks through this buffer
+     std::vector<uint8_t> set_tensor_buf;
+     ggml_context_ptr req_ctx;
++
++    struct repacked_weight_entry {
++        ggml_backend_buffer_t tag_buf    = nullptr;
++        void *                packed_ptr = nullptr;
++        void *                extra      = nullptr;
++        size_t                orig_size  = 0;
++    };
++    std::unordered_map<ggml_backend_buffer_t, std::unordered_map<uintptr_t, repacked_weight_entry>> repacked_weights;
++    std::unordered_map<ggml_backend_buffer_t, std::unordered_set<uintptr_t>> excluded_weight_addrs;
++    std::vector<uint8_t> repack_scratch;
++
++    void free_repacked_buffer(ggml_backend_buffer_t buffer) {
++        auto it = repacked_weights.find(buffer);
++        if (it != repacked_weights.end()) {
++            for (auto & kv : it->second) {
++                if (kv.second.tag_buf) {
++                    ggml_backend_buffer_free(kv.second.tag_buf);
++                }
++            }
++            repacked_weights.erase(it);
++        }
++        excluded_weight_addrs.erase(buffer);
++    }
++
++    void invalidate_repacked_range(ggml_backend_buffer_t buffer, const void * data, size_t size) {
++        if (!buffer || !data || repacked_weights.empty()) {
++            return;
++        }
++        auto it = repacked_weights.find(buffer);
++        if (it == repacked_weights.end() || it->second.empty()) {
++            return;
++        }
++        const uintptr_t w_beg = reinterpret_cast<uintptr_t>(data);
++        const uintptr_t w_end = size > 0 ? w_beg + size : w_beg + 1;
++        bool invalidated = false;
++        for (auto eit = it->second.begin(); eit != it->second.end(); ) {
++            const uintptr_t e_beg = eit->first;
++            const uintptr_t e_end = e_beg + std::max<size_t>(1, eit->second.orig_size);
++            if (w_beg < e_end && e_beg < w_end) {
++                if (eit->second.tag_buf) {
++                    ggml_backend_buffer_free(eit->second.tag_buf);
++                }
++                excluded_weight_addrs[buffer].insert(e_beg);
++                eit = it->second.erase(eit);
++                invalidated = true;
++            } else {
++                ++eit;
++            }
++        }
++        if (invalidated) {
++            for (auto & sgs : stored_graphs) {
++                sgs.clear();
++            }
++        }
++    }
++
++    void maybe_repack_graph_weights(uint32_t device, const std::vector<ggml_tensor *> & created, ggml_cgraph * graph) {
++        static const int repack_mode = []() {
++            const char * env = getenv("GGML_RPC_WEIGHT_REPACK");
++            return env ? atoi(env) : 1; // 0=off, 1=KleidiAI+CPU_REPACK (default), 2=CPU_REPACK only
++        }();
++        if (repack_mode <= 0) {
++            return;
++        }
++
++        ggml_backend_dev_t dev = ggml_backend_get_device(backends[device]);
++        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            return;
++        }
++        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++        if (!reg) {
++            return;
++        }
++        auto get_extra_bufts = (ggml_backend_dev_get_extra_bufts_t)
++            ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
++        if (!get_extra_bufts) {
++            return;
++        }
++        ggml_backend_buffer_type_t * extra_bufts = get_extra_bufts(dev);
++        if (!extra_bufts || !*extra_bufts) {
++            return;
++        }
++
++        auto mark_excluded = [&](const ggml_tensor * t) {
++            if (!t) {
++                return;
++            }
++            if (t->buffer && t->data && buffers.find(t->buffer) != buffers.end()) {
++                excluded_weight_addrs[t->buffer].insert(reinterpret_cast<uintptr_t>(t->data));
++            }
++            if (t->view_src && t->view_src->buffer && t->view_src->data &&
++                buffers.find(t->view_src->buffer) != buffers.end()) {
++                excluded_weight_addrs[t->view_src->buffer].insert(reinterpret_cast<uintptr_t>(t->view_src->data));
++            }
++        };
++
++        // Pass 1: exclude any tensor that is computed, viewed, input/output, or used in non-matmul ops / non-src0 slots.
++        for (const ggml_tensor * t : created) {
++            if (!t) {
++                continue;
++            }
++            if (t->view_src != nullptr || (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
++                mark_excluded(t);
++            }
++            if (t->op != GGML_OP_NONE) {
++                mark_excluded(t);
++                const bool is_mm = (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID);
++                for (int s = is_mm ? 1 : 0; s < GGML_MAX_SRC; ++s) {
++                    if (t->src[s]) {
++                        mark_excluded(t->src[s]);
++                    }
++                }
++            }
++        }
++
++        size_t newly_repacked = 0;
++        std::unordered_map<std::string, size_t> buft_counts;
++
++        // Pass 2: repack or attach repacked metadata to eligible static matmul weights (src[0]).
++        for (int i = 0; i < graph->n_nodes; ++i) {
++            ggml_tensor * node = graph->nodes[i];
++            if (!node || (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID)) {
++                continue;
++            }
++            ggml_tensor * src0 = node->src[0];
++            if (!src0 || src0->extra != nullptr || src0->op != GGML_OP_NONE || src0->view_src != nullptr) {
++                continue;
++            }
++            if ((src0->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
++                continue;
++            }
++            if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src0)) {
++                continue;
++            }
++            if (strstr(src0->name, "embd") != nullptr) {
++                continue;
++            }
++            ggml_backend_buffer_t orig_buf = src0->buffer;
++            if (!orig_buf || !src0->data || buffers.find(orig_buf) == buffers.end()) {
++                continue;
++            }
++            const uintptr_t addr = reinterpret_cast<uintptr_t>(src0->data);
++            auto ex_it = excluded_weight_addrs.find(orig_buf);
++            if (ex_it != excluded_weight_addrs.end() && ex_it->second.find(addr) != ex_it->second.end()) {
++                continue;
++            }
++
++            auto & buf_map = repacked_weights[orig_buf];
++            auto found = buf_map.find(addr);
++            if (found != buf_map.end()) {
++                src0->buffer = found->second.tag_buf;
++                src0->data   = found->second.packed_ptr;
++                src0->extra  = found->second.extra;
++                continue;
++            }
++
++            const size_t nbytes = ggml_nbytes(src0);
++            if (nbytes == 0) {
++                continue;
++            }
++
++            for (ggml_backend_buffer_type_t * p = extra_bufts; *p != nullptr; ++p) {
++                ggml_backend_buffer_type_t cand_buft = *p;
++                const char * buft_name = ggml_backend_buft_name(cand_buft);
++                const bool is_kleidi = buft_name && strcmp(buft_name, "CPU_KLEIDIAI") == 0;
++                if (is_kleidi) {
++                    if (repack_mode == 2) {
++                        continue;
++                    }
++                    // Prefer lossless in-place CPU_REPACK q6_K_8x8_q8_K over KleidiAI's per-row int8 Q6_K conversion (+22% RAM).
++                    if (src0->type == GGML_TYPE_Q6_K) {
++                        continue;
++                    }
++                }
++
++                ggml_backend_buffer_t tag_buf = ggml_backend_buft_alloc_buffer(cand_buft, 64);
++                if (!tag_buf || !tag_buf->iface.init_tensor || !tag_buf->iface.set_tensor) {
++                    if (tag_buf) {
++                        ggml_backend_buffer_free(tag_buf);
++                    }
++                    continue;
++                }
++
++                src0->buffer = tag_buf;
++                src0->extra  = nullptr;
++                const bool supported = ggml_backend_dev_supports_op(dev, node);
++                if (!supported) {
++                    src0->buffer = orig_buf;
++                    ggml_backend_buffer_free(tag_buf);
++                    continue;
++                }
++
++                const size_t alloc_size = ggml_backend_buft_get_alloc_size(cand_buft, src0);
++                void * orig_data = src0->data;
++
++                if (alloc_size <= nbytes) {
++                    if (tag_buf->iface.init_tensor(tag_buf, src0) != GGML_STATUS_SUCCESS || src0->extra == nullptr) {
++                        src0->buffer = orig_buf;
++                        src0->extra  = nullptr;
++                        ggml_backend_buffer_free(tag_buf);
++                        continue;
++                    }
++                    repack_scratch.resize(nbytes);
++                    memcpy(repack_scratch.data(), orig_data, nbytes);
++                    tag_buf->iface.set_tensor(tag_buf, src0, repack_scratch.data(), 0, nbytes);
++
++                    buf_map[addr] = { tag_buf, orig_data, src0->extra, nbytes };
++                } else {
++                    // Allocate a properly sized KleidiAI buffer so header + aligned blocks never overflow orig_buf.
++                    ggml_backend_buffer_free(tag_buf);
++                    ggml_backend_buffer_t side_buf = ggml_backend_buft_alloc_buffer(cand_buft, alloc_size);
++                    if (!side_buf) {
++                        src0->buffer = orig_buf;
++                        src0->extra  = nullptr;
++                        continue;
++                    }
++                    void * side_ptr = ggml_backend_buffer_get_base(side_buf);
++                    src0->buffer = side_buf;
++                    src0->data   = side_ptr;
++                    src0->extra  = nullptr;
++                    if (side_buf->iface.init_tensor(side_buf, src0) != GGML_STATUS_SUCCESS || src0->extra == nullptr) {
++                        src0->buffer = orig_buf;
++                        src0->data   = orig_data;
++                        src0->extra  = nullptr;
++                        ggml_backend_buffer_free(side_buf);
++                        continue;
++                    }
++                    side_buf->iface.set_tensor(side_buf, src0, orig_data, 0, nbytes);
++
++                    buf_map[addr] = { side_buf, side_ptr, src0->extra, nbytes };
++                }
++
++                ++newly_repacked;
++                if (buft_name) {
++                    buft_counts[buft_name]++;
++                }
++                break;
++            }
++        }
++
++        if (!repack_scratch.empty()) {
++            std::vector<uint8_t>().swap(repack_scratch);
++        }
++        if (newly_repacked > 0) {
++            std::string details;
++            for (const auto & kv : buft_counts) {
++                if (!details.empty()) {
++                    details += ", ";
++                }
++                details += kv.first + "=" + std::to_string(kv.second);
++            }
++            LOG_INFO("[rpc-repack] repacked %zu weight tensors (%s)\n", newly_repacked, details.c_str());
++        }
++    }
+ };
+ 
+ void rpc_server::hello(rpc_msg_hello_rsp & response) {
+@@ -1946,6 +2200,7 @@ bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
+     for (auto & sgs : stored_graphs) {
+         sgs.clear();
+     }
++    free_repacked_buffer(buffer);
+     ggml_backend_buffer_free(buffer);
+     buffers.erase(buffer);
+     return true;
+@@ -1959,6 +2214,7 @@ bool rpc_server::buffer_clear(const rpc_msg_buffer_clear_req & request) {
+         LOG_ERROR("[%s] buffer not found\n", __func__);
+         return false;
+     }
++    free_repacked_buffer(buffer);
+     ggml_backend_buffer_clear(buffer, request.value);
+     return true;
+ }
+@@ -1969,6 +2225,7 @@ bool rpc_server::memset_tensor(const rpc_msg_memset_tensor_req & request) {
+     if (!rpc_check_region(__func__, tensor, request.offset, request.size)) {
+         return false;
+     }
++    invalidate_repacked_range(tensor->buffer, (const char *) tensor->data + request.offset, request.size);
+ 
+     LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s, value: %u\n",
+             __func__, rpc_log_format_tensor(tensor).c_str(), (void *) tensor->buffer, tensor->data, request.offset,
+@@ -2103,6 +2360,7 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
+     if (!rpc_check_region(__func__, tensor, offset, size)) {
+         return false;
+     }
++    invalidate_repacked_range(tensor->buffer, (const char *) tensor->data + offset, size);
+     LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s\n",
+             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, offset,
+             rpc_log_format_size(size).c_str());
+@@ -2154,6 +2412,8 @@ bool rpc_server::set_tensor_2d(const std::vector<uint8_t> & input) {
+     if (!rpc_check_region(__func__, tensor, request.offset, request.size, request.n_copies, request.stride)) {
+         return false;
+     }
++    invalidate_repacked_range(tensor->buffer, (const char *) tensor->data + request.offset,
++                              request.n_copies > 0 ? (request.n_copies - 1) * request.stride + request.size : 0);
+     const uint8_t * data;
+     if (!reader.read_bytes(data, request.n_copies, request.size) || !reader.empty()) {
+         LOG_ERROR("[%s] data size does not match size * n_copies\n", __func__);
+@@ -2210,6 +2470,7 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
+     if (!rpc_check_region(__func__, tensor, request.offset, size)) {
+         return false;
+     }
++    invalidate_repacked_range(tensor->buffer, (const char *) tensor->data + request.offset, size);
+     ggml_backend_tensor_set(tensor, cached_file.data(), request.offset, size);
+     response.result = 1;
+     return true;
+@@ -2287,6 +2548,7 @@ bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_co
+ 
+     LOG_DBG2("[%s] src: %s -> dst: %s\n", __func__, rpc_log_format_tensor(src).c_str(), rpc_log_format_tensor(dst).c_str());
+ 
++    invalidate_repacked_range(dst->buffer, dst->data, ggml_nbytes(src));
+     response.result = ggml_backend_buffer_copy_tensor(src, dst);
+     return true;
+ }
+@@ -2369,6 +2631,8 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
+     }
+     const std::chrono::duration<double, std::milli> deserialize_ms = std::chrono::steady_clock::now() - t_deserialize;
+ 
++    maybe_repack_graph_weights(device, created, graph);
++
+     ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+     sg.graph = graph;
+@@ -2749,6 +3013,7 @@ rpc_server::~rpc_server() {
+         comm_free_device(dev_id);
+     }
+     for (auto buffer : buffers) {
++        free_repacked_buffer(buffer);
+         ggml_backend_buffer_free(buffer);
+     }
+ }

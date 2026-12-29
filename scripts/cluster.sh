@@ -13,21 +13,23 @@ DASH_PORT="${DASH_PORT:-11500}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-11434}"
 BACKEND_PORT="${BACKEND_PORT:-11435}"
-CTX_SIZE="${CTX_SIZE:-32768}"
+CTX_SIZE="${CTX_SIZE:-65536}"
 RPC_DEVICE="${RPC_DEVICE:-CPU}"
-RPC_THREADS="${RPC_THREADS:-6}"
+RPC_THREADS="${RPC_THREADS:-auto}"
 REASONING="${REASONING:-off}"
-# CPU reports real physical RAM (~15.1 GiB); Vulkan reports RAM+swap (~19.2 GiB)
+# Minimum free physical RAM (MiB) to preserve on every Android device (avoids zram/kswapd thrashing)
+MIN_FREE_AVAIL_MIB="${MIN_FREE_AVAIL_MIB:-1800}"
 if [ "$RPC_DEVICE" = "Vulkan0" ]; then
   FIT_TARGET="${FIT_TARGET:-8200}"
 else
-  FIT_TARGET="${FIT_TARGET:-3200}"
+  FIT_TARGET="${FIT_TARGET:-3800}"
 fi
 BASE_RPC_PORT="${BASE_RPC_PORT:-50052}"
 USE_RNDIS="${USE_RNDIS:-1}"
 REMOTE_DIR="/data/local/tmp/llama-rpc-vk"
 
 stop_all() {
+  adb start-server </dev/null >/dev/null 2>&1 || true
   echo "[cluster] Stopping dashboard, ollama-proxy and llama-server..."
   pkill -f "^python3 .*dashboard\.py" 2>/dev/null || true
   pkill -f "^python3 .*ollama-proxy\.py" 2>/dev/null || true
@@ -36,7 +38,7 @@ stop_all() {
   for dev in $(adb devices | awk 'NR>1 && $2=="device" {print $1}'); do
     if timeout 3 adb -s "$dev" shell "echo ok" >/dev/null 2>&1; then
       echo "[cluster] Stopping ggml-rpc-server on $dev..."
-      adb -s "$dev" shell "pkill -f ggml-rpc-server 2>/dev/null || true" >/dev/null 2>&1 || true
+      adb -s "$dev" shell "pkill -f '[g]gml-rpc-server' 2>/dev/null || true" >/dev/null 2>&1 || true
     fi
   done
   adb forward --remove-all 2>/dev/null || true
@@ -49,7 +51,7 @@ ensure_rndis_ip() {
   if [ -z "$ipaddr" ] && [ "$USE_RNDIS" = "1" ]; then
     echo "[cluster] Enabling USB RNDIS Ethernet on $dev..." >&2
     adb -s "$dev" shell "svc usb setFunctions rndis" >/dev/null 2>&1 || true
-    for _ in 1 2 3 4 5 6; do
+    for _ in $(seq 1 12); do
       sleep 1
       ipaddr=$(adb -s "$dev" shell "ip -4 -o addr show rndis0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null | tr -d '\r' || true)
       if [ -n "$ipaddr" ] && ping -c 1 -W 1 "$ipaddr" >/dev/null 2>&1; then
@@ -62,17 +64,90 @@ ensure_rndis_ip() {
   fi
 }
 
+detect_threads() {
+  local dev="$1"
+  if [ "$RPC_THREADS" != "auto" ]; then
+    echo "$RPC_THREADS"
+    return
+  fi
+  local big
+  big=$(adb -s "$dev" shell '
+    n=0
+    for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
+      [ -r "$f" ] || continue
+      v=$(cat "$f" 2>/dev/null || echo 0)
+      [ "$v" -gt 2200000 ] && n=$((n + 1))
+    done
+    echo "$n"
+  ' 2>/dev/null | tr -d '\r' || true)
+  if [ -z "$big" ] || [ "$big" -le 0 ] || [ "$big" -gt 6 ]; then
+    echo 6
+  else
+    echo "$big"
+  fi
+}
+
+# Sort devices by physical RAM (MemTotal) descending so --fit's greedy RPC0..RPCn fill
+# always saturates the highest-RAM flagship devices first before spilling to smaller nodes.
+sort_devices_by_ram() {
+  local dev mem
+  for dev in "$@"; do
+    if timeout 4 adb -s "$dev" shell "echo ok" >/dev/null 2>&1; then
+      mem=$(adb -s "$dev" shell "awk '/^MemTotal:/ {print \$2}' /proc/meminfo 2>/dev/null || echo 0" 2>/dev/null | tr -d '\r' || echo 0)
+      printf "%s %s\n" "${mem:-0}" "$dev"
+    fi
+  done | sort -rn | awk '{print $2}'
+}
+
+calc_device_fit_target() {
+  local dev="$1"
+  if [ "$RPC_DEVICE" = "Vulkan0" ]; then
+    echo "$FIT_TARGET"
+    return
+  fi
+  local stats
+  stats=$(adb -s "$dev" shell "awk '/^MemTotal:/ {t=\$2} /^MemAvailable:/ {a=\$2} END {printf \"%d %d\n\", t/1024, a/1024}' /proc/meminfo 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
+  local total_mib avail_mib
+  total_mib=$(echo "$stats" | awk '{print $1}')
+  avail_mib=$(echo "$stats" | awk '{print $2}')
+  if [ -z "$total_mib" ] || [ "$total_mib" -le 0 ] || [ -z "$avail_mib" ] || [ "$avail_mib" -le 0 ]; then
+    echo "$FIT_TARGET"
+    return
+  fi
+  # ggml-cpu reports MemTotal as free; reserve (MemTotal - MemAvailable) + MIN_FREE_AVAIL_MIB
+  local needed=$((total_mib - avail_mib + MIN_FREE_AVAIL_MIB))
+  if [ "$needed" -gt "$FIT_TARGET" ]; then
+    echo "$needed"
+  else
+    echo "$FIT_TARGET"
+  fi
+}
+
 generate_presets() {
   local rpc_csv="$1"
+  local fit_csv="${2:-$FIT_TARGET}"
   cat << PRE > "$PRESET_FILE"
 [*]
 rpc = $rpc_csv
 fit = on
-fit-target = $FIT_TARGET
+fit-target = $fit_csv
 ctx-size = $CTX_SIZE
+parallel = 1
 flash-attn = on
 jinja = true
 reasoning = $REASONING
+PRE
+  if [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf" ]; then
+    cat << PRE >> "$PRESET_FILE"
+
+[qwen4-35b-tw-ud35-vl-64k]
+model = $MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf
+mmproj = $MODELS_DIR/qwen4-35b-tw-ud35-vl/mmproj-F16.gguf
+spec-type = draft-mtp
+spec-draft-n-max = 1
+PRE
+  fi
+  cat << PRE >> "$PRESET_FILE"
 
 [qwen4-35b-tw-dpo-v2]
 model = $MODELS_DIR/qwen4-35b-tw-dpo-v2.gguf
@@ -88,6 +163,23 @@ device = RPC0
 model = $MODELS_DIR/qwen4b-tw-dpo-v2-q8_0.gguf
 device = RPC0
 PRE
+  if [ -f "$MODELS_DIR/Qwen4-35B-A3B-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" ]; then
+    cat << PRE >> "$PRESET_FILE"
+
+[qwen4-35b-a3b-ud-q4-k-xl]
+model = $MODELS_DIR/Qwen4-35B-A3B-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+mmproj = $MODELS_DIR/Qwen4-35B-A3B-UD-Q4_K_XL/mmproj-F16.gguf
+spec-type = draft-mtp
+spec-draft-n-max = 1
+PRE
+  fi
+  if [ -f "$MODELS_DIR/neutrino-2/Neutrino-2-Q5_0.gguf" ]; then
+    cat << PRE >> "$PRESET_FILE"
+
+[neutrino-2-q5_0]
+model = $MODELS_DIR/neutrino-2/Neutrino-2-Q5_0.gguf
+PRE
+  fi
   # Also auto-include any extra .gguf files user drops into MODELS_DIR
   for f in "$MODELS_DIR"/*.gguf; do
     [ -e "$f" ] || continue
@@ -100,6 +192,7 @@ PRE
 }
 
 start_all() {
+  adb start-server </dev/null >/dev/null 2>&1 || true
   if systemctl --user is-active --quiet ollama.service 2>/dev/null; then
     echo "[cluster] Stopping ollama.service to free port $PORT..."
     systemctl --user stop ollama.service
@@ -109,18 +202,21 @@ start_all() {
   adb forward --remove-all 2>/dev/null || true
 
   local rpc_list=()
+  local fit_list=()
   local idx=0
-  local all_devs
-  all_devs=$(adb devices | awk 'NR>1 && $2=="device" {print $1}')
+  local raw_devs all_devs
+  raw_devs=$(adb devices | awk 'NR>1 && $2=="device" {print $1}')
 
-  if [ -z "$all_devs" ]; then
+  if [ -z "$raw_devs" ]; then
     echo "[cluster] ERROR: No ADB devices detected." >&2
     exit 1
   fi
+  all_devs=$(sort_devices_by_ram $raw_devs)
 
-  local local_cpu_size local_vk_size
+  local local_cpu_size local_vk_size local_rpc_size
   local_cpu_size=$(stat -c%s "$BUNDLE_DIR/libggml-cpu.so")
   local_vk_size=$(stat -c%s "$BUNDLE_DIR/libggml-vulkan.so")
+  local_rpc_size=$(stat -c%s "$BUNDLE_DIR/libggml-rpc.so")
 
   for dev in $all_devs; do
     if ! timeout 4 adb -s "$dev" shell "echo ok" >/dev/null 2>&1; then
@@ -131,10 +227,11 @@ start_all() {
     local model
     model=$(adb -s "$dev" shell "getprop ro.product.model" 2>/dev/null | tr -d '\r')
 
-    local r_cpu_size r_vk_size
+    local r_cpu_size r_vk_size r_rpc_size
     r_cpu_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-cpu.so 2>/dev/null || echo 0" | tr -d '\r')
     r_vk_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-vulkan.so 2>/dev/null || echo 0" | tr -d '\r')
-    if [ "$r_cpu_size" != "$local_cpu_size" ] || [ "$r_vk_size" != "$local_vk_size" ]; then
+    r_rpc_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-rpc.so 2>/dev/null || echo 0" | tr -d '\r')
+    if [ "$r_cpu_size" != "$local_cpu_size" ] || [ "$r_vk_size" != "$local_vk_size" ] || [ "$r_rpc_size" != "$local_rpc_size" ]; then
       echo "[cluster] Pushing updated RPC bundle to $dev ($model)..."
       adb -s "$dev" shell "mkdir -p $REMOTE_DIR/cache"
       adb -s "$dev" push "$BUNDLE_DIR/." "$REMOTE_DIR/" >/dev/null
@@ -148,19 +245,28 @@ start_all() {
       rndis_ip=$(ensure_rndis_ip "$dev")
     fi
 
-    adb -s "$dev" shell "pkill -f ggml-rpc-server 2>/dev/null || true" >/dev/null 2>&1 || true
+    local dev_threads
+    dev_threads=$(detect_threads "$dev")
+
+    adb -s "$dev" shell "pkill -f '[g]gml-rpc-server' 2>/dev/null || true; am kill-all 2>/dev/null || true" >/dev/null 2>&1 || true
+    sleep 1
+
+    local dev_fit
+    dev_fit=$(calc_device_fit_target "$dev")
 
     if [ -n "$rndis_ip" ]; then
-      echo "[cluster] Starting RPC ($RPC_DEVICE -t $RPC_THREADS) on $dev ($model) -> direct USB RNDIS ${rndis_ip}:50052..."
-      adb -s "$dev" shell "nohup sh -c 'cd $REMOTE_DIR && LD_LIBRARY_PATH=$REMOTE_DIR XDG_CACHE_HOME=$REMOTE_DIR/cache exec ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d $RPC_DEVICE -t $RPC_THREADS -c' </dev/null >$REMOTE_DIR/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
+      echo "[cluster] Starting RPC ($RPC_DEVICE -t $dev_threads, fit-target=${dev_fit}MiB) on $dev ($model) -> direct USB RNDIS ${rndis_ip}:50052..."
+      adb -s "$dev" shell "nohup sh -c 'cd $REMOTE_DIR && LD_LIBRARY_PATH=$REMOTE_DIR HOME=$REMOTE_DIR XDG_CACHE_HOME=$REMOTE_DIR/cache exec ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d $RPC_DEVICE -t $dev_threads -c' </dev/null >$REMOTE_DIR/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
       rpc_list+=("${rndis_ip}:50052")
+      fit_list+=("$dev_fit")
     else
       local port=$((BASE_RPC_PORT + idx))
       idx=$((idx + 1))
-      echo "[cluster] Starting RPC ($RPC_DEVICE -t $RPC_THREADS) on $dev ($model) -> adb forward 127.0.0.1:$port..."
-      adb -s "$dev" shell "nohup sh -c 'cd $REMOTE_DIR && LD_LIBRARY_PATH=$REMOTE_DIR XDG_CACHE_HOME=$REMOTE_DIR/cache exec ./ggml-rpc-server -H 127.0.0.1 -p 50052 -d $RPC_DEVICE -t $RPC_THREADS -c' </dev/null >$REMOTE_DIR/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
+      echo "[cluster] Starting RPC ($RPC_DEVICE -t $dev_threads, fit-target=${dev_fit}MiB) on $dev ($model) -> adb forward 127.0.0.1:$port..."
+      adb -s "$dev" shell "nohup sh -c 'cd $REMOTE_DIR && LD_LIBRARY_PATH=$REMOTE_DIR HOME=$REMOTE_DIR XDG_CACHE_HOME=$REMOTE_DIR/cache exec ./ggml-rpc-server -H 127.0.0.1 -p 50052 -d $RPC_DEVICE -t $dev_threads -c' </dev/null >$REMOTE_DIR/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
       adb -s "$dev" forward "tcp:$port" tcp:50052 >/dev/null
       rpc_list+=("127.0.0.1:$port")
+      fit_list+=("$dev_fit")
     fi
   done
 
@@ -170,9 +276,10 @@ start_all() {
   fi
 
   sleep 2
-  local rpc_csv
+  local rpc_csv fit_csv
   rpc_csv=$(IFS=,; echo "${rpc_list[*]}")
-  generate_presets "$rpc_csv"
+  fit_csv=$(IFS=,; echo "${fit_list[*]}")
+  generate_presets "$rpc_csv" "$fit_csv"
 
   echo "[cluster] Verifying RPC devices ($rpc_csv):"
   LD_LIBRARY_PATH="$HOST_DIR" "$HOST_DIR/llama-server" --rpc "$rpc_csv" --list-devices
@@ -212,6 +319,7 @@ start_all() {
 }
 
 status_all() {
+  adb start-server </dev/null >/dev/null 2>&1 || true
   echo "=== ADB Devices ==="
   adb devices -l
   echo "=== USB RNDIS Interfaces ==="

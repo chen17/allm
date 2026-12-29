@@ -95,7 +95,7 @@ SM8750 (`Snapdragon 8 Elite for Galaxy`) topology:
 
 ### Additional Findings
 - **Row split (`-sm row`)**: Not supported by `ggml-rpc` (`device RPC0 does not support split buffers`); layer split (`-sm layer`) is required.
-- **ARM KleidiAI (`-DGGML_CPU_KLEIDIAI=ON`)**: Compiled cleanly with NDK r29, but triggered `free(): invalid next size` on `qwen4exp` 35B over RPC due to repack buffer size mismatch. Disabled (`-DGGML_CPU_KLEIDIAI=OFF`) while retaining full `-march=armv8.7-a+fp16+fp16fml+dotprod+i8mm+bf16`.
+- **ARM KleidiAI (`-DGGML_CPU_KLEIDIAI=ON`) & `CPU_REPACK` (`-DGGML_CPU_REPACK=ON`) over RPC**: Initially triggered `free(): invalid next size` or fell back to un-repacked `CPU` buffers because `ggml-rpc` never exposed extra buffer types, lost `tensor->extra` across deserializations, and allocated `ggml_nbytes(tensor)` without KleidiAI's 64-byte aligned header padding. Fixed in [`patches/rpc-kleidiai-repack.patch`](../patches/rpc-kleidiai-repack.patch) (see §8), yielding up to **4.48× faster prefill** (`198.56 tok/s` on 4B `Q8_0`) and **+45% faster decode** (`16.97 tok/s` on 4B `Q4_K_M`).
 - **Per-model device pinning (`models-preset.ini`)**: Splitting `qwen4b` (2.7 GB) across 3 phones dropped decode from `12.20 tok/s` → `8.36 tok/s` due to unnecessary cross-phone hops. Pinning 4B models to `device = RPC0` yielded **`15.86 tok/s`** live (faster than the host Ryzen 5 8600G CPU's `14.96 tok/s`).
 - **Why 35B MoE (`5.84–7.28 tok/s`) outran 4B Dense (`3.88 tok/s` on Vulkan)**: `qwen4-35b` (`qwen4exp`) activates only 8 of 256 experts (~3B active parameters, `embedding_length=2048`), whereas `qwen4b` (`qwen35`) is dense (4.21B active parameters every token, `embedding_length=2560`).
 
@@ -161,3 +161,54 @@ Findings:
 - **Tensor parallelism works functionally, but is 8–14× slower on decode.** Every layer needs at least one all-reduce. With ~1–2 ms per USB/TCP round trip, 33–41 layers × multiple round trips costs far more than the compute saved by splitting each layer.
 - Direct phone↔phone all-reduce improves prefill (20 → 29 tok/s) but decode remains unusable.
 - **Conclusion**: on USB-tethered phones, keep `-sm layer`. Tensor parallelism would need a low-latency interconnect (RDMA / NVLink-class), not 1 ms TCP hops.
+
+---
+
+## 8. Fixing ARM KleidiAI & `I8MM` Weight Repacking over `ggml-rpc`
+
+### 8.1 Root Causes in Upstream `ggml-rpc`
+1. **No `extra_buffer_type` or `tensor->extra` propagation**: `rpc_server` allocates every remote buffer via `ggml_backend_get_default_buffer_type(backends[dev_id])` (`CPU`, never `CPU_KLEIDIAI` or `CPU_REPACK`), explicitly rejects `tensor->extra != nullptr` in `rpc_server::init_tensor`, and reconstructs fresh `ggml_tensor` structs (`extra = nullptr`) on each RPC request.
+2. **Buffer size overflow (`free(): invalid next size`)**: KleidiAI prepends a `kleidiai_weight_header` plus 64-byte alignment (e.g. `+64 B` on `Q4_0`, `+22.5%` on `Q6_K` re-quantized to per-row `Q8`), whereas `ggml_backend_rpc_buffer_type_get_alloc_size` does not query the server when `ne[0] % 512 == 0` and reserves only `ggml_nbytes(tensor)`.
+3. **16 MB chunked `set_tensor` incompatibility**: Both `CPU_KLEIDIAI` and `CPU_REPACK` assert `offset == 0 && size == ggml_nbytes(tensor)` inside `set_tensor`, incompatible with uncached 16 MB chunked `rpc_server::set_tensor` transfers.
+
+### 8.2 Fix (`patches/rpc-kleidiai-repack.patch`)
+Implemented **server-side lazy weight repacking** inside `rpc_server::graph_compute` with zero wire-protocol changes and full `-c` disk-cache compatibility:
+- Scans the deserialized graph to exclude non-weight tensors (`GET_ROWS` / tied `token_embd.weight`, `view_src`, computed op outputs, and non-`src[0]` operands) and invalidates any repacked region if subsequently written via `set_tensor*` / `memset_tensor` / `copy_tensor`.
+- Repacks in-place with zero permanent RAM overhead whenever `alloc_size <= ggml_nbytes(src0)`, and allocates an aligned `side_buf` of `alloc_size` bytes whenever `alloc_size > ggml_nbytes(src0)` (preventing heap corruption).
+- Routes 2D `Q8_0` / `Q4_0` `MUL_MAT` weights to **`CPU_KLEIDIAI` (`I8MM`)**, and routes `Q4_K` / `Q5_K` / `Q6_K` (`q6_K_8x8_q8_K`, lossless in-place) plus all 3D MoE `MUL_MAT_ID` expert tensors to **`CPU_REPACK` (`I8MM`)** (tunable via `GGML_RPC_WEIGHT_REPACK=0|1|2`).
+
+### 8.3 Measured Speedup (`-d CPU -t 6 -c`, `-fa on`, USB RNDIS)
+
+| Model | Metric | Baseline (No Repack) | `CPU_REPACK` Only (`Mode 2`) | **KleidiAI + `CPU_REPACK` (`Mode 1`)** | Gain |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`qwen4b-tw-dpo-v2-q8_0`** (1 phone) | Prefill `pp64` | `44.36 tok/s` | `118.86 tok/s` | **`198.56 tok/s`** | **4.48×** |
+| **`qwen4b-tw-dpo-v2-q8_0`** (1 phone) | Decode `tg32` | `11.95 tok/s` | **`12.22 tok/s`** | `11.57 tok/s` | +2% (Mode 2) |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** (1 phone) | Prefill `pp64` | `43.00 tok/s` | — | **`81.39 tok/s`** | **1.89× (+89%)** |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** (1 phone) | Decode `tg16` | `11.72 tok/s` | — | **`16.97 tok/s`** | **+45%** |
+| **`qwen4-35b-tw-dpo-v2`** (3 phones) | Prefill `pp64` | `34.56 tok/s` | — | **`47.38 tok/s`** | **+37%** |
+| **`qwen4-35b-tw-ud35-vl-64k`** (3 phones, 64K ctx + VL + MTP, live HTTP) | `pp561` / `tg128` | `tg = 6.81 tok/s` | — | **`35.01` / `7.38 tok/s`** | **+8% decode, fast prefill** |
+
+---
+
+## 9. Scaling to a 5-Device Heterogeneous Cluster (`SM8750` + `MT6991` + `SM8550`, 72 GB RAM)
+
+Adding a MediaTek Dimensity 9400+ (`MT6991`, 12 GB RAM) tablet and a Snapdragon 8 Gen 2 (`SM8550`, 12 GB RAM) tablet alongside the three 16 GB `SM8750` phones brings total cluster RAM to **66.1 GiB physical (`72 GB` marketed)** across 5 dedicated USB 3.0 RNDIS links.
+
+### 9.1 Single-Device SoC & Backend Comparison (`qwen4b-tw-dpo-v2-q4_k_m`, 2.54 GiB)
+
+| SoC | CPU Topology | Backend / Threads | Prefill `pp64` | Decode `tg32` | Notes |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **Qualcomm `SM8750`** (16 GB) | 2× Oryon-L (4.47 GHz) + 6× Oryon-M (3.53 GHz) | `CPU -t 6` (`I8MM` Repack) | **`81.39 tok/s`** | **`16.97 tok/s`** | LPDDR5X-10667 (`85.4 GB/s`) |
+| **MediaTek `MT6991`** (12 GB) | 1× X925 (3.73 GHz) + 3× X4 (3.30 GHz) + 4× A720 (2.40 GHz) | `CPU -t 6` (`I8MM` Repack) | **`54.59 tok/s`** | **`11.49 tok/s`** | Sweet spot (`-t 8` dropped `tg` to `9.10`, `-t 4` dropped `pp` to `47.07`) |
+| **MediaTek `MT6991`** (12 GB) | Mali-G925-Immortalis MC12 (`KHR_coopmat`) | `Vulkan0` | `12.75 tok/s` | `9.80 tok/s` | CPU `I8MM` Repack is **4.28×** faster on prefill & **+17%** faster on decode |
+| **Qualcomm `SM8550`** (12 GB) | 1× X3 (3.36 GHz) + 4× A715/A710 (2.80 GHz) + 3× A510 (2.02 GHz) | `CPU -t 5` (`I8MM` Repack) | **`43.14 tok/s`** | **`8.60 tok/s`** | `-t 5` avoids A510 little cores (`+14.6%` `pp`, `+5.7%` `tg` vs `-t 6`) |
+
+### 9.2 Does `MT6991` (ARMv9.2-A with SVE2) Need a Separate Binary?
+**No — the shared `armv8.7-a+fp16+fp16fml+dotprod+i8mm+bf16` + `KleidiAI` + `CPU_REPACK` bundle is already optimal:**
+- Cortex-X925 / Cortex-X4 / Cortex-A720 implement **128-bit SVE2 (`sve_cnt = 16` bytes)**, identical in vector width to **128-bit NEON `I8MM`** (`SMMLA`/`UMMLA`/`USMMLA`), and `MT6991` does not implement SME/SME2.
+- In `llama.cpp`, both `ggml-cpu/arch/arm/repack.cpp` (`ggml_cpu_get_sve_cnt() == QK8_0`) and `ggml-cpu/kleidiai/kleidiai.cpp` (`runtime_feat.sve_cnt == QK8_0`) only dispatch to SVE microkernels when `sve_cnt == 32` (**256-bit SVE**, e.g. Graviton 3/4). Furthermore, `KleidiAI v1.32.0` compiles its microkernels with per-file target flags and dispatches dynamically at runtime, while keeping global `-march` free of `+sve` preserves a single universal binary across `SM8750` (no SVE), `MT6991`, and `SM8550`.
+
+### 9.3 Heterogeneous Cluster Scheduling (`scripts/cluster.sh`)
+- **RAM-descending greedy tiering**: `llama-server --fit on` fills `RPC0 → RPC1 → ... → RPCn` greedily. Sorting devices by `MemTotal` descending places the 16 GB `SM8750` flagships at `RPC0..RPC2`, `MT6991` at `RPC3`, and `SM8550` at `RPC4`, so 4B models (`RPC0`) and ≤33 GB models stay on the fastest `SM8750` tier while 35B+ / 50B+ models spill cleanly onto `MT6991` and `SM8550`.
+- **Per-SoC auto thread count (`RPC_THREADS=auto`)**: Counts cores with `cpuinfo_max_freq > 2.2 GHz` capped at `6`, automatically selecting `-t 6` on `SM8750` & `MT6991` and `-t 5` on `SM8550`.
+- **Dynamic per-device `fit-target` CSV**: Because `ggml-cpu` reports `MemTotal` rather than `MemAvailable`, `cluster.sh` computes `max(FIT_TARGET, MemTotal - MemAvailable + 1800 MiB)` per device so non-debloated 12 GB tablets never exceed physical free RAM or trigger zram/`kswapd` thrashing.
