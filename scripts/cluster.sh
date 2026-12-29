@@ -291,11 +291,6 @@ start_all() {
   fi
   all_devs=$(sort_devices_by_ram $raw_devs)
 
-  local local_cpu_size local_vk_size local_rpc_size
-  local_cpu_size=$(stat -c%s "$BUNDLE_DIR/libggml-cpu.so")
-  local_vk_size=$(stat -c%s "$BUNDLE_DIR/libggml-vulkan.so")
-  local_rpc_size=$(stat -c%s "$BUNDLE_DIR/libggml-rpc.so")
-
   for dev in $all_devs; do
     if ! timeout 4 adb -s "$dev" shell "echo ok" >/dev/null 2>&1; then
       echo "[cluster] WARN: Skipping $dev (adb shell failed/closed)" >&2
@@ -305,14 +300,23 @@ start_all() {
     local model
     model=$(adb -s "$dev" shell "getprop ro.product.model" 2>/dev/null | tr -d '\r')
 
+    local dev_bundle="$BUNDLE_DIR"
+    if [ -d "${BUNDLE_DIR}-v82" ] && ! adb -s "$dev" shell "grep -qw i8mm /proc/cpuinfo" >/dev/null 2>&1; then
+      dev_bundle="${BUNDLE_DIR}-v82"
+    fi
+    local local_cpu_size local_vk_size local_rpc_size
+    local_cpu_size=$(stat -c%s "$dev_bundle/libggml-cpu.so")
+    local_vk_size=$(stat -c%s "$dev_bundle/libggml-vulkan.so")
+    local_rpc_size=$(stat -c%s "$dev_bundle/libggml-rpc.so")
+
     local r_cpu_size r_vk_size r_rpc_size
     r_cpu_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-cpu.so 2>/dev/null || echo 0" | tr -d '\r')
     r_vk_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-vulkan.so 2>/dev/null || echo 0" | tr -d '\r')
     r_rpc_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-rpc.so 2>/dev/null || echo 0" | tr -d '\r')
     if [ "$r_cpu_size" != "$local_cpu_size" ] || [ "$r_vk_size" != "$local_vk_size" ] || [ "$r_rpc_size" != "$local_rpc_size" ]; then
-      echo "[cluster] Pushing updated RPC bundle to $dev ($model)..."
+      echo "[cluster] Pushing updated RPC bundle ($(basename "$dev_bundle")) to $dev ($model)..."
       adb -s "$dev" shell "mkdir -p $REMOTE_DIR/cache"
-      adb -s "$dev" push "$BUNDLE_DIR/." "$REMOTE_DIR/" >/dev/null
+      adb -s "$dev" push "$dev_bundle/." "$REMOTE_DIR/" >/dev/null
       adb -s "$dev" shell "chmod +x $REMOTE_DIR/ggml-rpc-server"
     else
       adb -s "$dev" shell "mkdir -p $REMOTE_DIR/cache"
@@ -364,7 +368,9 @@ start_all() {
 
   local eff_models_max="$MODELS_MAX"
   if [ "$eff_models_max" = "auto" ]; then
-    if [ "${#rpc_list[@]}" -ge 5 ]; then
+    if [ "${#rpc_list[@]}" -ge 6 ]; then
+      eff_models_max=4
+    elif [ "${#rpc_list[@]}" -eq 5 ]; then
       eff_models_max=3
     elif [ "${#rpc_list[@]}" -eq 4 ]; then
       eff_models_max=2

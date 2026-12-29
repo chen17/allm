@@ -90,6 +90,8 @@ cmake --build build-android-vk \
   --target ggml-rpc-server ggml ggml-vulkan ggml-cpu ggml-rpc -j "$(nproc)"
 ```
 
+*(Optional — for older ARMv8.2-A devices such as `SM8250` Snapdragon 865+ that lack `i8mm`, build a companion `phone-bundle-vk-v82/libggml-cpu.so` with `-DGGML_CPU_ARM_ARCH="armv8.2-a+fp16+dotprod"`; `cluster.sh` auto-detects `i8mm` in `/proc/cpuinfo` and pushes `phone-bundle-vk-v82` automatically.)*
+
 ### Package & Strip Phone Bundle (~14 MB Total)
 ```bash
 mkdir -p phone-bundle-vk
