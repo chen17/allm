@@ -1,37 +1,58 @@
 # allm — Android Phone Cluster for Local LLM Inference
 
-Turn USB-connected Android flagship phones (Snapdragon 8 Elite / SM8750, 16 GB RAM each, **no root required**) into a distributed memory & compute pool for a Linux host running `llama.cpp` (`llama-server`), exposed over LAN as a drop-in **Ollama + OpenAI + Web UI** endpoint on port `11434`.
+Turn USB-connected Android phones and tablets (**no root required**) into a heterogeneous distributed memory & compute cluster for a Linux host running `llama.cpp` (`llama-server`), exposed over LAN as a drop-in **Ollama + OpenAI + Codex + MCP + Web UI** endpoint on port `11434`.
 
-## Architecture
+## Architecture (`3 + 1 + 1 + 1` Resident Multi-Pool + 6-Node Full Cluster)
 
 ```text
-  LAN Clients (Page Assist / Open WebUI / Ollama SDK / OpenAI SDK / Browser)
-                            │
-                            ▼
-                http://<HOST_IP>:11434
-          ┌────────────────────────────────────┐
-          │  ollama-proxy.py (0.0.0.0:11434)   │  Dual Ollama (/api/*) + OpenAI (/v1/*) + Web UI
-          └─────────────────┬──────────────────┘
-                            │ 127.0.0.1:11435
-          ┌─────────────────▼──────────────────┐
-          │  llama-server (router + presets)   │  --models-preset, --fit on, -fa on, reasoning=off
-          └───┬──────────────┬──────────────┬──┘
-              │ USB 3.0      │ USB 3.0      │ USB 3.0
-              │ RNDIS TCP    │ RNDIS TCP    │ RNDIS TCP
-              ▼              ▼              ▼
-       ┌────────────┐ ┌────────────┐ ┌────────────┐
-       │  Phone-A   │ │  Phone-B   │ │  Phone-C   │  ggml-rpc-server
-       │ SM-F9680   │ │ SM-F9680   │ │ SM-F968B   │  -d CPU -t 6 -c (or Vulkan0)
-       │ SM8750 16G │ │ SM8750 16G │ │ SM8750 16G │  ~11.5 GB usable each (~34 GB total)
-       └────────────┘ └────────────┘ └────────────┘
+   LAN Clients (Codex CLI / Antigravity MCP / Page Assist / Open WebUI / Browser)
+                                        │
+                                        ▼
+                            http://<HOST_IP>:11434
+              ┌────────────────────────────────────────────────────┐
+              │  ollama-proxy.py (0.0.0.0:11434) + dashboard.py    │
+              │  Ollama (/api/*) + OpenAI (/v1/*) + SSE Keepalive  │
+              └─────────────────────────┬──────────────────────────┘
+                                        │ 127.0.0.1:11435
+              ┌─────────────────────────▼──────────────────────────┐
+              │  llama-server Router (--models-preset, max=4)      │
+              │  Host: AMD Ryzen 5 8600G (routing only, 0 AI ops)  │
+              └──┬─────────┬─────────┬─────────┬─────────┬─────────┘
+                 │         │         │         │         │   6× Dedicated 5 Gbps
+                 ▼         ▼         ▼         ▼         ▼   USB 3.0 RNDIS TCP
+             ┌───────────────────────────┐ ┌───────┐ ┌───────┐ ┌───────┐
+             │   Pool 1 (RPC0..RPC2)     │ │Pool 2 │ │Pool 3 │ │Pool 4 │
+             │  3× SM-F9680 / SM-F968B   │ │ RPC3  │ │ RPC4  │ │ RPC5  │
+             │  Snapdragon 8 Elite 16GB  │ │MT6991Z│ │SM8550 │ │SM8250 │
+             │  48 GB LPDDR5X (35B+VL)   │ │ 12 GB │ │ 12 GB │ │ 8 GB  │
+             │  Resident: 35B MoE 64K    │ │4B Q4KM│ │4B Q8_0│ │Expand │
+             └───────────────────────────┘ └───────┘ └───────┘ └───────┘
 ```
 
-## Hardware Profile (3× SM8750 Cluster)
+## Hardware & Memory Bandwidth Specifications
 
-- **Host (`amd`)**: AMD Ryzen 5 8600G, 59 GiB DDR5 RAM, Ubuntu 26.04 LTS, Quad-Renesas `uPD720202` PCIe USB 3.0 card + AMD 600-series USB 3.2 controller.
-- **Nodes (3× Samsung SM-F9680 / SM-F968B)**: Qualcomm Snapdragon 8 Elite for Galaxy (`SM8750`: 2× 4.47 GHz Oryon Prime + 6× 3.53 GHz Oryon Performance, Adreno 830 GPU, 16 GB LPDDR5X, Android 16/17 retail `user/release-keys`, locked bootloader, non-rooted).
-- **Combined usable cluster RAM/VRAM**: **~34 GB** (~11.3–12.3 GB free per phone after reversible non-root debloat).
-- **NVIDIA GPU equivalence**: Roughly **RTX 5090 (32 GB) – A100 (40 GB)** memory capacity at **Jetson Orin Nano** inference throughput (`6–16 tok/s`) and **~15–25 W** total phone cluster power.
+### 1. Android Compute Nodes (80 GB Total RAM / ~54.5 GiB Usable)
+
+All nodes run stock retail Android (`user/release-keys`, locked bootloader, **no root**) with `ggml-rpc-server -d CPU -c` over dedicated USB 3.0 SuperSpeed (`5000M`) RNDIS links:
+
+| Node / Pool | Device | SoC & CPU Microarchitecture | ISA & RPC Kernel Path | Memory Config (64-bit, 4×16-bit) | Peak Memory BW | Effective LLM BW* | Single-Node 4B `Q4_K_M` (`pp64` / `tg32`) |
+| :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: |
+| **`RPC0–RPC2` (×3)**<br>Pool 1 (35B + VL) | Samsung `SM-F9680` ×2, `SM-F968B` ×1 | **Snapdragon 8 Elite (`SM8750`)**<br>2× Oryon-L @ 4.47 GHz + 6× Oryon-M @ 3.53 GHz | ARMv8.7-A<br>`KleidiAI` + `I8MM` (`-t 6`) | **16 GB** each (48 GB)<br>LPDDR5X-9600 / 10667 (`4800–5333 MHz`) | **`76.8–85.3 GB/s`**<br>(per phone) | **`46.3 GB/s`**<br>(54–60% peak) | **`81.39` / `16.97 tok/s`** |
+| **`RPC3` (×1)**<br>Pool 2 (Fast 4B) | Samsung `SM-X936B` | **Dimensity 9400+ (`MT6991Z`)**<br>1× X925 @ 3.73 GHz + 3× X4 @ 3.30 GHz + 4× A720 @ 2.40 GHz | ARMv9.2-A (128b SVE2)<br>`KleidiAI` + `I8MM` (`-t 6`) | **12 GB**<br>LPDDR5X-9600 / 10667 (`4800–5333 MHz`) | **`76.8–85.3 GB/s`** | **`31.4 GB/s`**<br>(37–41% peak) | **`54.59` / `11.49 tok/s`** |
+| **`RPC4` (×1)**<br>Pool 3 (4B `Q8_0`) | Samsung `SM-X910` | **Snapdragon 8 Gen 2 (`SM8550`)**<br>1× X3 @ 3.36 GHz + 4× A715/A710 @ 2.80 GHz + 3× A510 @ 2.02 GHz | ARMv9.0-A<br>`KleidiAI` + `I8MM` (`-t 5`) | **12 GB**<br>LPDDR5X-8533 (`4266 MHz`) | **`68.3 GB/s`** | **`23.5 GB/s`**<br>(34% peak) | **`43.14` / `8.60 tok/s`** |
+| **`RPC5` (×1)**<br>Pool 4 / 6-Node | Samsung `SM-T970` | **Snapdragon 865+ (`SM8250`)**<br>1× A77 @ 3.09 GHz + 3× A77 @ 2.42 GHz + 4× A55 @ 1.80 GHz | ARMv8.2-A<br>`DotProd` `SDOT` (`-t 4`) | **8 GB**<br>LPDDR5-5500 (`2750 MHz`) | **`44.0 GB/s`** | **`14.4 GB/s`**<br>(33% peak) | **`24.71` / `5.28 tok/s`** |
+| **6-Node Total** | **3 Phones + 3 Tablets** | **48 ARM64 Cores** (33 Big/Prime threads active) | Auto-dispatched (`I8MM` / `DotProd`) | **80 GB Marketed**<br>(`73.6 GiB` physical, **`~54.5 GiB` free**) | **`~419–453 GB/s`**<br>(aggregate) | **`~208 GB/s`**<br>(aggregate) | **Up to 4 Concurrent Resident Models** |
+
+*\*Effective LLM BW = `2.73 GB` (`2.54 GiB` `qwen4b-tw-dpo-v2-q4_k_m` weights streamed per token) × sustained single-device `tg32` `tok/s` over USB RNDIS RPC.*
+
+### 2. Host Coordinator & Dedicated PCIe USB 3.x Interconnect
+
+- **Host System**: AMD Ryzen 5 8600G (6C/12T Zen 4), 64 GB (`59 GiB`) DDR5 RAM, Ubuntu 26.04 LTS — **strictly system orchestration & HTTP/RPC routing (0 AI layers run on host CPU/iGPU)**.
+- **USB 3.x Controllers (6× Independent `5000M` SuperSpeed Links)**:
+  - **4× Independent Renesas `uPD720202` PCIe xHCI Controllers** (`03:00.0`–`06:00.0` behind PCIe switch): 4 dedicated `5 Gbps` USB 3.0 root hubs (1 device per controller, zero hub contention).
+  - **2× Native AMD 600-Series / Phoenix USB 3.2 Ports** (`20 Gbps` xHCI root hub): 2 dedicated `5 Gbps` USB 3.0 links.
+  - **Transport Performance**: Kernel USB RNDIS (`rndis_host`), **`145–456 MB/s`** bulk push throughput, **`~1.4 ms`** ping RTT.
+- **Power & GPU Equivalence**: Roughly **A100 (80 GB) / 2× RTX 5090 (64 GB)** total memory capacity (or **RTX 5090 32 GB** on the fast 3× `SM8750` pool alone) at **Jetson Orin Nano** per-stream throughput (`7–17 tok/s`) and **~20–35 W** total Android cluster power.
 
 ---
 
@@ -57,6 +78,7 @@ All measurements collected end-to-end against `llama-server` (`b13743`) across t
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | Same + **ARM `I8MM` RPC Weight Repack** (`SM8750`, `-t 6`) | **`81.39 tok/s`** (`pp64`) | **`16.97 tok/s`** | **+89%** prefill, **+45%** gen vs un-repacked |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 device (`MT6991` Dimensity 9400+)**, **ARM `I8MM` RPC Repack** (`-t 6`) | **`54.59 tok/s`** (`pp64`) | **`11.49 tok/s`** | **4.28×** faster prefill & **+17%** gen vs Mali-G925 Vulkan (`12.75`/`9.80`) |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 device (`SM8550` Snapdragon 8 Gen 2)**, **ARM `I8MM` RPC Repack** (`-t 5`) | **`43.14 tok/s`** (`pp64`) | **`8.60 tok/s`** | 5 big cores (`1×X3 + 4×A715/A710`) > `-t 6` (`37.63`/`8.14`) |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 device (`SM8250` Snapdragon 865+)**, **ARMv8.2 `DotProd` Repack** (`-t 4`) | **`24.71 tok/s`** (`pp64`) | **`5.28 tok/s`** | 4× Cortex-A77 cores (`phone-bundle-vk-v82`) |
 | **`qwen4b-tw-dpo-v2-q8_0`** (4.5 GB Dense) | **1 phone pinned (`RPC0`, `SM8750`)**, **KleidiAI `I8MM` RPC Repack** | **`198.56 tok/s`** (`pp64`) | **`11.57–12.22 tok/s`** | **4.48×** prefill (`44.36 → 198.56 tok/s`) |
 
 ### 2. Think ON vs. No-Think (`reasoning = off`) Comparison

@@ -194,15 +194,15 @@ Implemented **server-side lazy weight repacking** inside `rpc_server::graph_comp
 
 Adding a MediaTek Dimensity 9400+ (`MT6991`, 12 GB RAM), a Snapdragon 8 Gen 2 (`SM8550`, 12 GB RAM), and a Snapdragon 865+ (`SM8250`, 8 GB RAM) tablet alongside the three 16 GB `SM8750` phones brings total cluster RAM to **73.6 GiB physical (`80 GB` marketed)** across 6 dedicated USB 3.0 RNDIS links.
 
-### 9.1 Single-Device SoC & Backend Comparison (`qwen4b-tw-dpo-v2-q4_k_m`, 2.54 GiB)
+### 9.1 Single-Device SoC, Memory Speed & Backend Comparison (`qwen4b-tw-dpo-v2-q4_k_m`, 2.54 GiB / 2.73 GB)
 
-| SoC | CPU Topology | Backend / Threads | Prefill `pp64` | Decode `tg32` | Notes |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| **Qualcomm `SM8750`** (16 GB) | 2× Oryon-L (4.47 GHz) + 6× Oryon-M (3.53 GHz) | `CPU -t 6` (`I8MM` Repack) | **`81.39 tok/s`** | **`16.97 tok/s`** | LPDDR5X-10667 (`85.4 GB/s`) |
-| **MediaTek `MT6991`** (12 GB) | 1× X925 (3.73 GHz) + 3× X4 (3.30 GHz) + 4× A720 (2.40 GHz) | `CPU -t 6` (`I8MM` Repack) | **`54.59 tok/s`** | **`11.49 tok/s`** | Sweet spot (`-t 8` dropped `tg` to `9.10`, `-t 4` dropped `pp` to `47.07`) |
-| **MediaTek `MT6991`** (12 GB) | Mali-G925-Immortalis MC12 (`KHR_coopmat`) | `Vulkan0` | `12.75 tok/s` | `9.80 tok/s` | CPU `I8MM` Repack is **4.28×** faster on prefill & **+17%** faster on decode |
-| **Qualcomm `SM8550`** (12 GB) | 1× X3 (3.36 GHz) + 4× A715/A710 (2.80 GHz) + 3× A510 (2.02 GHz) | `CPU -t 5` (`I8MM` Repack) | **`43.14 tok/s`** | **`8.60 tok/s`** | `-t 5` avoids A510 little cores (`+14.6%` `pp`, `+5.7%` `tg` vs `-t 6`) |
-| **Qualcomm `SM8250`** (8 GB) | 1× A77 (3.09 GHz) + 3× A77 (2.42 GHz) + 4× A55 (1.80 GHz) | `CPU -t 4` (`ARMv8.2 DotProd` Repack) | **`24.71 tok/s`** | **`5.28 tok/s`** | Adreno 650 lacks Vulkan `int dot`; auto-deployed `phone-bundle-vk-v82` |
+| SoC | CPU Topology | Memory Specs (64-bit, 4×16-bit) & Peak BW | Backend / Threads | Prefill `pp64` | Decode `tg32` | Effective LLM BW |
+| :--- | :--- | :--- | :--- | :---: | :---: | :---: |
+| **Qualcomm `SM8750`** (16 GB) | 2× Oryon-L (4.47 GHz) + 6× Oryon-M (3.53 GHz) | LPDDR5X-9600/10667 (`76.8–85.3 GB/s`) | `CPU -t 6` (`I8MM` Repack) | **`81.39 tok/s`** | **`16.97 tok/s`** | **`46.3 GB/s`** (54–60%) |
+| **MediaTek `MT6991Z`** (12 GB) | 1× X925 (3.73 GHz) + 3× X4 (3.30 GHz) + 4× A720 (2.40 GHz) | LPDDR5X-9600/10667 (`76.8–85.3 GB/s`) | `CPU -t 6` (`I8MM` Repack) | **`54.59 tok/s`** | **`11.49 tok/s`** | **`31.4 GB/s`** (37–41%) |
+| **MediaTek `MT6991Z`** (12 GB) | Mali-G925-Immortalis MC12 (`KHR_coopmat`) | LPDDR5X-9600/10667 (`76.8–85.3 GB/s`) | `Vulkan0` | `12.75 tok/s` | `9.80 tok/s` | `26.8 GB/s` (31–35%) |
+| **Qualcomm `SM8550`** (12 GB) | 1× X3 (3.36 GHz) + 4× A715/A710 (2.80 GHz) + 3× A510 (2.02 GHz) | LPDDR5X-8533 (`68.3 GB/s`) | `CPU -t 5` (`I8MM` Repack) | **`43.14 tok/s`** | **`8.60 tok/s`** | **`23.5 GB/s`** (34%) |
+| **Qualcomm `SM8250`** (8 GB) | 1× A77 (3.09 GHz) + 3× A77 (2.42 GHz) + 4× A55 (1.80 GHz) | LPDDR5-5500 (`44.0 GB/s`) | `CPU -t 4` (`ARMv8.2 DotProd`) | **`24.71 tok/s`** | **`5.28 tok/s`** | **`14.4 GB/s`** (33%) |
 
 ### 9.2 Does `MT6991` (ARMv9.2-A with SVE2) Need a Separate Binary?
 **No — the shared `armv8.7-a+fp16+fp16fml+dotprod+i8mm+bf16` + `KleidiAI` + `CPU_REPACK` bundle is already optimal:**
