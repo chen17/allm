@@ -166,6 +166,9 @@ PRE
   if [ -f "$MODELS_DIR/qwen4b-tw-dpo-v2-q8_0.gguf" ] && [ "$n_devs" -ge 5 ]; then
     PRELOAD_TARGETS+=("qwen4b-tw-dpo-v2-q8_0")
   fi
+  if [ -f "$MODELS_DIR/gemma-4-e2b-it/gemma-4-E2B-it-Q4_0.gguf" ] && [ "$n_devs" -ge 6 ]; then
+    PRELOAD_TARGETS+=("gemma-4-e2b-it")
+  fi
   if [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf" ]; then
     cat << PRE >> "$PRESET_FILE"
 
@@ -247,6 +250,44 @@ rpc = ${rpcs[0]}
 fit-target = ${fits[0]}
 PRE
     fi
+  fi
+
+  if [ -f "$MODELS_DIR/gemma-4-26b-a4b-it/gemma-4-26B-A4B-it-Q4_0.gguf" ]; then
+    local gemma26_rpc="$pool1_rpc"
+    local gemma26_fit="$pool1_fit"
+    if [ "$n_devs" -ge 2 ] && [ "$RPC_DEVICE" != "Vulkan0" ]; then
+      gemma26_rpc="${rpcs[0]},${rpcs[1]}"
+      gemma26_fit="3800,3800"
+    fi
+    cat << PRE >> "$PRESET_FILE"
+
+[gemma-4-26b-a4b-it]
+model = $MODELS_DIR/gemma-4-26b-a4b-it/gemma-4-26B-A4B-it-Q4_0.gguf
+mmproj = $MODELS_DIR/gemma-4-26b-a4b-it/mmproj-gemma-4-26B-A4B-it-Q8_0.gguf
+rpc = $gemma26_rpc
+fit-target = $gemma26_fit
+PRE
+  fi
+
+  if [ -f "$MODELS_DIR/gemma-4-e2b-it/gemma-4-E2B-it-Q4_0.gguf" ]; then
+    local gemma_e2b_rpc="${rpcs[0]}"
+    local gemma_e2b_fit="${fits[0]}"
+    if [ "$n_devs" -ge 6 ]; then
+      gemma_e2b_rpc="${rpcs[5]}"
+      gemma_e2b_fit="2800"
+    elif [ "$n_devs" -ge 4 ]; then
+      gemma_e2b_rpc="${rpcs[3]}"
+      gemma_e2b_fit="${fits[3]}"
+    fi
+    cat << PRE >> "$PRESET_FILE"
+
+[gemma-4-e2b-it]
+model = $MODELS_DIR/gemma-4-e2b-it/gemma-4-E2B-it-Q4_0.gguf
+mmproj = $MODELS_DIR/gemma-4-e2b-it/mmproj-gemma-4-E2B-it-Q8_0.gguf
+rpc = $gemma_e2b_rpc
+fit-target = $gemma_e2b_fit
+ctx-size = 16384
+PRE
   fi
 
   if [ -f "$MODELS_DIR/neutrino-2/Neutrino-2-Q5_0.gguf" ]; then

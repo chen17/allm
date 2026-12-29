@@ -35,6 +35,13 @@ MODEL_ALIASES = {
     "qwen4-35b-tw-ud35-vl-64k:latest": "qwen4-35b-tw-ud35-vl-64k",
     "qwen4-35b-tw-ud35-vl": "qwen4-35b-tw-ud35-vl-64k",
     "qwen4-35b-tw-ud35-vl:latest": "qwen4-35b-tw-ud35-vl-64k",
+    "gemma-4-26b-a4b-it": "gemma-4-26b-a4b-it",
+    "gemma-4-26b-a4b-it:latest": "gemma-4-26b-a4b-it",
+    "gemma4:26b": "gemma-4-26b-a4b-it",
+    "gemma4:latest": "gemma-4-26b-a4b-it",
+    "gemma-4-e2b-it": "gemma-4-e2b-it",
+    "gemma-4-e2b-it:latest": "gemma-4-e2b-it",
+    "gemma4:e2b": "gemma-4-e2b-it",
     "qwen4-35b-tw-dpo-v2": "qwen4-35b-tw-dpo-v2",
     "qwen4-35b-tw-dpo-v2:latest": "qwen4-35b-tw-dpo-v2",
     "seventeenus/qwen4-35b-tw-dpo-v2": "qwen4-35b-tw-dpo-v2",
@@ -53,6 +60,8 @@ MODEL_ALIASES = {
 
 OLLAMA_CATALOG = [
     ("qwen4-35b-tw-ud35-vl-64k:latest", "qwen4-35b-tw-ud35-vl-64k", "35B", "UD-Q4_K_XL", "qwen4exp"),
+    ("gemma-4-26b-a4b-it:latest", "gemma-4-26b-a4b-it", "26B", "QAT-Q4_0", "gemma4"),
+    ("gemma-4-e2b-it:latest", "gemma-4-e2b-it", "E2B", "QAT-Q4_0", "gemma4"),
     ("qwen4-35b-tw-dpo-v2:latest", "qwen4-35b-tw-dpo-v2", "35B", "Q4_K_M/Q8_0", "qwen4exp"),
     ("seventeenus/qwen4-35b-tw-dpo-v2:latest", "qwen4-35b-tw-dpo-v2", "35B", "Q4_K_M/Q8_0", "qwen4exp"),
     ("qwen4b-tw-dpo-v2:latest", "qwen4b-tw-dpo-v2-q8_0", "4B", "Q8_0", "qwen35"),

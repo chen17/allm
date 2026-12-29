@@ -25,7 +25,7 @@ Turn USB-connected Android phones and tablets (**no root required**) into a hete
              │  3× SM-F9680 / SM-F968B   │ │ RPC3  │ │ RPC4  │ │ RPC5  │
              │  Snapdragon 8 Elite 16GB  │ │MT6991Z│ │SM8550 │ │SM8250 │
              │  48 GB LPDDR5X (35B+VL)   │ │ 12 GB │ │ 12 GB │ │ 8 GB  │
-             │  Resident: 35B MoE 64K    │ │4B Q4KM│ │4B Q8_0│ │Expand │
+             │  Resident: 35B / Gemma26B │ │4B Q4KM│ │4B Q8_0│ │Gemma2B│
              └───────────────────────────┘ └───────┘ └───────┘ └───────┘
 ```
 
@@ -72,6 +72,9 @@ All measurements collected end-to-end against `llama-server` (`b13743`) across t
 | **`qwen4-35b-tw-dpo-v2`** | Same + **built-in MTP speculative decoding** (`draft-mtp`, `n-max 1`) | `9.77 tok/s` | **`7.27 tok/s`** (live) | +11% vs same config without MTP |
 | **`qwen4-35b-tw-dpo-v2`** | Same + **KleidiAI + ARM `I8MM` RPC Weight Repack** | **`47.38 tok/s`** (`pp64`) | **`7.28 tok/s`** | **+37%** prefill, 485 tensors repacked |
 | **`qwen4-35b-tw-ud35-vl-64k`** (34.1 GB `UD-Q4_K_XL` + VL) | 3 phones, **KleidiAI + `I8MM` Repack + MTP** (`64K ctx`, `parallel=1`) | **`35.01 tok/s`** (`pp561`) | **`7.38 tok/s`** (live) | Multimodal + 64K ctx, 548 tensors repacked |
+| **`gemma-4-26b-a4b-it`** (13.6 GB QAT `Q4_0` MoE + VL) | **2 phones (`RPC0,RPC1` `SM8750`)**, **KleidiAI + `I8MM` Repack** (`64K ctx`) | **`73.73–77.11 tok/s`** (`pp256`) | **`10.41–10.53 tok/s`** | **+41% faster** decode & **2.2×** prefill vs 35B, only 2 phones! (3 phones: `9.71`; ext MTP: `6.40`) |
+| **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 phone (`RPC0` `SM8750`)**, **KleidiAI `I8MM` Repack** (`-t 6`) | **`244.02–274.82 tok/s`** (`pp256`) | **`24.87 tok/s`** | 100% `CPU_KLEIDIAI` (275 tensors repacked) |
+| **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 tablet (`RPC5` `SM8250` S865+)**, **KleidiAI `DotProd` Repack** (`-t 4`) | **`103.18 tok/s`** (`pp64`) | **`8.10 tok/s`** | **4.18×** prefill & **+53%** gen vs `Q4_K_M` on same 2020 tablet (Pool 4 resident) |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** (2.7 GB Dense) | 2 phones, `adb forward`, Vulkan | `2.33 tok/s` | `3.44 tok/s` | Cross-phone split overhead |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | 2 phones, USB RNDIS, Vulkan | `3.61 tok/s` | `3.88 tok/s` | |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 phone pinned (`RPC0`)**, USB RNDIS, **Oryon CPU `-t 6`** | **`21.57–54.92 tok/s`** | **`15.86 tok/s`** | **4.6×** gen (faster than host 8600G CPU!) |

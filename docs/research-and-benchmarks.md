@@ -213,3 +213,15 @@ Adding a MediaTek Dimensity 9400+ (`MT6991`, 12 GB RAM), a Snapdragon 8 Gen 2 (`
 - **RAM-descending greedy tiering**: `llama-server --fit on` fills `RPC0 → RPC1 → ... → RPCn` greedily. Sorting devices by `MemTotal` descending places the 16 GB `SM8750` flagships at `RPC0..RPC2`, `MT6991` at `RPC3`, and `SM8550` at `RPC4`, so 4B models (`RPC0`) and ≤33 GB models stay on the fastest `SM8750` tier while 35B+ / 50B+ models spill cleanly onto `MT6991` and `SM8550`.
 - **Per-SoC auto thread count (`RPC_THREADS=auto`)**: Counts cores with `cpuinfo_max_freq > 2.2 GHz` capped at `6`, automatically selecting `-t 6` on `SM8750` & `MT6991` and `-t 5` on `SM8550`.
 - **Dynamic per-device `fit-target` CSV**: Because `ggml-cpu` reports `MemTotal` rather than `MemAvailable`, `cluster.sh` computes `max(FIT_TARGET, MemTotal - MemAvailable + 1800 MiB)` per device so non-debloated 12 GB tablets never exceed physical free RAM or trigger zram/`kswapd` thrashing.
+
+### 9.4 Google Gemma 4 (`QAT Q4_0`) Benchmarks on ARM KleidiAI RPC
+
+Because Google's official Gemma 4 QAT GGUFs (`ggml-org/gemma-4-*-it-GGUF`) use **`Q4_0`** weights, 100% of 2D linear layers route directly into ARM **`CPU_KLEIDIAI`** (`I8MM` on `SM8750`/`MT6991Z`/`SM8550`, `DOTPROD` on `SM8250`), while 3D MoE expert tensors route into `CPU_REPACK` (`q4_0_4x8`):
+
+| Model | Cluster Placement | Prefill (`pp64` / `pp256`) | Decode (`tg`) | Key Finding |
+| :--- | :--- | :---: | :---: | :--- |
+| **`gemma-4-e2b-it` (`Q4_0`)** | 1× `SM8750` (`RPC0`, `-t 6`) | **`244.02` / `274.82 tok/s`** | **`24.87 tok/s`** | 275/275 tensors in `CPU_KLEIDIAI` `I8MM` |
+| **`gemma-4-e2b-it` (`Q4_0` + `mmproj`)** | 1× `SM8250` (`RPC5`, `-t 4`, Pool 4 resident) | **`103.18 tok/s`** (`pp64`) | **`8.10 tok/s`** (`7.06` w/ MTP) | **4.18×** faster prefill & **+53%** faster decode than 4B `Q4_K_M` (`24.71` / `5.28`) on 2020 Snapdragon 865+ |
+| **`gemma-4-26b-a4b-it` (`Q4_0` MoE + `mmproj`)** | **2× `SM8750` (`RPC0,RPC1`)** | **`73.73` / `77.11 tok/s`** | **`10.53 tok/s`** (`10.41` live HTTP) | **Best 26B-A4B config** (265 tensors repacked; leaves `RPC2` free!) |
+| **`gemma-4-26b-a4b-it` (`Q4_0` MoE)** | 3× `SM8750` (`RPC0,RPC1,RPC2`) | `68.77` / `75.80 tok/s` | `9.71 tok/s` | Extra USB RNDIS hop makes 3 phones 8% slower than 2 phones |
+| **`gemma-4-26b-a4b-it` + External MTP (`Q8_0`)** | 2× `SM8750` (`draft-mtp`, `n-max 1`) | `28.12 tok/s` (`pp41`) | `6.40 tok/s` (51.6% accept) | Separate 441 MB `gemma4-assistant` `Q8_0` 262K-vocab head adds extra RPC pass → disabled |
