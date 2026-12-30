@@ -159,6 +159,9 @@ for dev in "${TARGETS[@]}"; do
     settings put global window_animation_scale 0 2>/dev/null || true
     settings put global transition_animation_scale 0 2>/dev/null || true
     settings put global animator_duration_scale 0 2>/dev/null || true
+    settings put global sem_enhanced_cpu_responsiveness 1 2>/dev/null || true
+    settings put global restricted_device_performance \"0, 0\" 2>/dev/null || true
+    settings put global ram_expand_size 0 2>/dev/null || true
     settings put system aod_mode 0 2>/dev/null || true
     am kill-all 2>/dev/null || true
   " >/dev/null 2>&1 || true

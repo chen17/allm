@@ -53,13 +53,14 @@ curl -L --fail -o android-ndk-r29-linux.zip \
 unzip -q android-ndk-r29-linux.zip
 ```
 
-### Apply Patches (Qualcomm Adreno 830 Vulkan MMVQ + Server-Side RPC KleidiAI/`I8MM` Repack)
+### Apply Patches (Qualcomm Adreno 830 Vulkan MMVQ + Server-Side RPC KleidiAI/`I8MM` Repack + Persistent Threadpool & `TCP_QUICKACK`)
 ```bash
 git -C llama.cpp apply /path/to/allm/patches/vulkan-qualcomm-mmvq.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-kleidiai-repack.patch
+git -C llama.cpp apply /path/to/allm/patches/rpc-threadpool-quickack.patch
 ```
 
-### Build KleidiAI + `I8MM` Repack + Vulkan + RPC Server (`ggml-rpc-server`, `libggml-cpu.so`, `libggml-rpc.so`, `libggml-vulkan.so`)
+### Build KleidiAI + `I8MM` Repack + Oryon-1 ThinLTO + RPC Server (`ggml-rpc-server`, `libggml-cpu.so`, `libggml-rpc.so`, `libggml-vulkan.so`)
 ```bash
 NDK="$PWD/android-ndk-r29"
 VK_INC="$PWD/Vulkan-Headers/include"
@@ -70,6 +71,10 @@ cmake -S llama.cpp -B build-android-vk -G Ninja \
   -DANDROID_ABI=arm64-v8a \
   -DANDROID_PLATFORM=android-31 \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -mtune=oryon-1 -flto=thin" \
+  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -mtune=oryon-1 -flto=thin" \
+  -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="-flto=thin" \
+  -DCMAKE_EXE_LINKER_FLAGS_RELEASE="-flto=thin" \
   -DGGML_VULKAN=ON \
   -DGGML_RPC=ON \
   -DGGML_OPENMP=OFF \

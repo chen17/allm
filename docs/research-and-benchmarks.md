@@ -307,3 +307,26 @@ Compiled from upstream `kernel.org` **`Linux 7.4.0`** (`2026-12-20`, containing 
 | **Pool 4** (`1× SM8250`, 8 GB) | **`gemma-4-e2b-it`** `pp69` / `tg128` | `8.10 tok/s` (`tg32`) | `51.73` / `7.97 tok/s` | — | **`46.73` / `7.24 tok/s`** | Resident multimodal edge pool |
 
 **Conclusion**: Host TCP/RNDIS & CPU governor tuning (`tune-host.sh`) contributes a measurable **+4% to +8%** gain on multi-phone RPC streaming, while the custom `-march=znver4` **`Linux 7.4.0-zen4-allm`** kernel edges `Gemma-4-26B` (`62.33 → 63.54 tok/s` prefill, `10.71 → 10.73 tok/s` decode, `8.30 → 8.54 tok/s` @ 2.2K) and `MT6991Z` (`12.17 → 12.30 tok/s`) slightly higher (+1%–3%) with rock-solid `mmap`/`munmap` stability — confirming that >95% of end-to-end throughput is now cleanly saturated by the Android devices' ARMv9 KleidiAI cores and LPDDR5X memory bandwidth.
+
+---
+
+## 12. Phone-Side Persistent `ggml_threadpool`, Userspace `TCP_QUICKACK`, Oryon-1 ThinLTO & Samsung Governor Tuning
+
+Inspecting `/proc/<pid>/status` on the live Android nodes revealed `Threads: 1` between RPC calls and uncovered four untouched phone-side bottlenecks:
+
+### 12.1 Four Phone-Side Bottlenecks & Fixes ([`patches/rpc-threadpool-quickack.patch`](../patches/rpc-threadpool-quickack.patch))
+1. **Upstream `ggml-rpc-server` Disposable Threadpool Bug**: `ggml_backend_rpc_start_server()` called `ggml_backend_set_n_threads()` without creating or attaching a persistent `ggml_threadpool`. Consequently, `ggml_graph_compute()` hit `disposable_threadpool = true` on **every single `RPC_CMD_GRAPH_COMPUTE`**, calling `pthread_create()` and `pthread_join()` `N - 1` times per subgraph hop (~15–30 OS threads spawned and destroyed per token across 3 phones) and resetting Android EAS/WALT per-thread utilization (`util_avg = 0`, causing cores to drop to `614–1017 MHz` between hops). Attaching a persistent `ggml_threadpool` (`poll = 50` hybrid ARM `yield` spin-wait before `pthread_cond_wait` sleep) keeps worker threads hot across RPC hops while dropping to `0%` CPU within ~20 ms when idle.
+   - *Qualcomm `core_ctl` caveat*: Querying `sched_getaffinity(0)` at idle startup on Qualcomm `SM8550`/`SM8250` observes temporarily `core_ctl`-paused big cores (`cpu5` or `cpu6,7`) as masked out; pinning `N` spin-barrier threads to a `core_ctl`-truncated mask causes Android EAS to stack two spin-barrier threads on `cpu7` instead of a low-capacity `A510` little core, creating 4 ms CFS timeslice barrier stalls. Leaving `GGML_RPC_CPUMASK=off` by default lets Android EAS dynamically place the persistent high-`util_avg` threads 1-per-core across all big/Prime cores (`MT6991Z`, which lacks Qualcomm `core_ctl`, also supports `GGML_RPC_CPUMASK=0xfc` for `13.06 tok/s`).
+2. **Phone-Side Userspace `TCP_QUICKACK` (No Root Required)**: Stock non-rooted Android cannot run `ip route change ... quickack 1` on `rndis0`. Re-arming `setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, 1)` inside `socket_t::impl::recv_data()` plus `SO_BUSY_POLL=50` and `4 MiB` `SO_RCVBUF`/`SO_SNDBUF` flushes phone → host ACKs immediately without Android's 40 ms `TCP_DELACK_MIN` delay.
+3. **NDK r29 Clang 21 `-mtune=oryon-1` + ThinLTO (`-flto=thin`)**: Cross-compiling `phone-bundle-vk` with `-O3 -mtune=oryon-1 -flto=thin` (and `phone-bundle-vk-v82` with `-O3 -mtune=cortex-a77 -flto=thin`) optimizes instruction scheduling for Oryon's 8-wide pipeline and enables cross-TU inlining across `libggml-cpu.so` and `libggml-rpc.so`.
+4. **Non-Root Samsung One UI Performance Settings**: Enabling `settings put global sem_enhanced_cpu_responsiveness 1`, `restricted_device_performance "0, 0"`, and `ram_expand_size 0` via `adb shell` in `optimize-phone.sh` / `cluster.sh` accelerates Prime-core frequency ramp-up without root.
+
+### 12.2 Measured Phone-Side Optimization Results (Live HTTP on `Linux 7.4.0-zen4-allm`, `128K` + `Q8_0` KV)
+
+| Pool & Device(s) | Model | Before Phone Patch (`7.4.0-zen4-allm`) | **After Phone Patch (`Persistent Pool + QuickAck + ThinLTO`)** | Phone-Side Speedup |
+| :--- | :--- | :---: | :---: | :--- |
+| **Pool 1 Alt** (`2× SM8750`) | **`gemma-4-26b-a4b-it`** (`tg128` / `2.8K`-ctx `tg`) | `10.73 tok/s` (`8.54` @ 2.2K) | **`12.72–12.90 tok/s`** (`9.19–9.39` @ 2.8K) | **+18.5% to +20.2% decode** (+8–10% long-ctx) |
+| **Pool 4** (`1× SM8250` S865+) | **`gemma-4-e2b-it`** (`tg128`) | `7.24–8.10 tok/s` | **`8.88–9.14 tok/s`** | **+12.8% to +26.2% decode** |
+| **Pool 2** (`1× MT6991Z` D9400+) | **`qwen4b-tw-dpo-v2-q4_k_m`** (`tg128`) | `12.30 tok/s` | **`12.72–13.06 tok/s`** (`13.24` peak) | **+3.4% to +6.2% decode** |
+| **Pool 3** (`1× SM8550` S8G2) | **`qwen4b-tw-dpo-v2-q8_0`** (`tg128`) | `7.64–7.91 tok/s` | **`7.96–8.02 tok/s`** | **+1.4% to +5.0% decode** |
+| **Pool 1** (`3× SM8750`) | **`qwen4-35b-tw-ud35-vl-64k`** (`pp2348` / `tg128`) | `40.13` / `7.53–7.90 tok/s` | **`40.48` (`45.5` chunk) / `7.73–8.04 tok/s`** | **Sustained `>8.0 tok/s` decode, faster 2.3K prefill** |

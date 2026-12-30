@@ -1,0 +1,221 @@
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 088a9ed..ae57ace 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -25,6 +25,10 @@
+ #include <filesystem>
+ #include <algorithm>
+ #include <atomic>
++#if defined(__linux__)
++#include <sched.h>
++#include <sys/resource.h>
++#endif
+ 
+ namespace fs = std::filesystem;
+ 
+@@ -3151,13 +3155,107 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+     }
+ }
+ 
++#if defined(__linux__)
++static long rpc_read_cpu_max_freq_khz(int cpu_id) {
++    const char * files[2] = { "cpuinfo_max_freq", "scaling_max_freq" };
++    char path[128];
++    for (const char * fname : files) {
++        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/%s", cpu_id, fname);
++        FILE * f = fopen(path, "r");
++        if (f) {
++            long khz = 0;
++            if (fscanf(f, "%ld", &khz) != 1) {
++                khz = 0;
++            }
++            fclose(f);
++            if (khz > 0) {
++                return khz;
++            }
++        }
++    }
++    return 0;
++}
++
++static std::string rpc_configure_cpu_affinity_mask(bool (&cpumask)[GGML_MAX_N_THREADS], size_t n_threads) {
++    memset(cpumask, 0, sizeof(cpumask));
++    const char * mask_env = std::getenv("GGML_RPC_CPUMASK");
++    // Default to "off" so Qualcomm core_ctl / Android EAS can dynamically place persistent
++    // high-utilization threads onto all big/Prime cores without spin-barrier core collisions.
++    if (!mask_env || strcmp(mask_env, "0") == 0 || strcmp(mask_env, "off") == 0 || strcmp(mask_env, "none") == 0) {
++        return "off";
++    }
++    if (strncmp(mask_env, "0x", 2) == 0) {
++        unsigned long long bits = strtoull(mask_env + 2, nullptr, 16);
++        std::string desc;
++        for (int c = 0; c < GGML_MAX_N_THREADS && c < 64; ++c) {
++            if ((bits >> c) & 1ULL) {
++                cpumask[c] = true;
++                if (!desc.empty()) desc += ",";
++                desc += std::to_string(c);
++            }
++        }
++        return desc.empty() ? "off" : desc;
++    }
++
++    // "auto": inspect all present sysfs CPUs (not sched_getaffinity, which omits core_ctl-paused big cores at idle)
++    struct cpu_freq_entry {
++        int  cpu;
++        long khz;
++    };
++    std::vector<cpu_freq_entry> candidates;
++    bool has_freq = false;
++    for (int c = 0; c < GGML_MAX_N_THREADS && c < 64; ++c) {
++        long khz = rpc_read_cpu_max_freq_khz(c);
++        if (khz > 0) {
++            has_freq = true;
++            candidates.push_back({ c, khz });
++        }
++    }
++    if (!has_freq || candidates.size() <= n_threads) {
++        return "off";
++    }
++
++    // Pick the top n_threads highest-frequency cores (tie-break toward higher CPU indices,
++    // keeping cpu0..1 free for USB RNDIS network softirqs and excluding little efficiency cores).
++    std::sort(candidates.begin(), candidates.end(), [](const cpu_freq_entry & a, const cpu_freq_entry & b) {
++        if (a.khz != b.khz) {
++            return a.khz > b.khz;
++        }
++        return a.cpu > b.cpu;
++    });
++
++    std::vector<int> chosen;
++    chosen.reserve(n_threads);
++    for (size_t i = 0; i < n_threads; ++i) {
++        cpumask[candidates[i].cpu] = true;
++        chosen.push_back(candidates[i].cpu);
++    }
++    std::sort(chosen.begin(), chosen.end());
++    std::string desc;
++    for (int c : chosen) {
++        if (!desc.empty()) desc += ",";
++        desc += std::to_string(c);
++    }
++    return desc;
++}
++#endif
++
++typedef struct ggml_threadpool * (*rpc_ggml_threadpool_new_t)(struct ggml_threadpool_params * params);
++typedef void (*rpc_ggml_threadpool_free_t)(struct ggml_threadpool * threadpool);
++typedef void (*rpc_ggml_backend_cpu_set_threadpool_t)(ggml_backend_t backend_cpu, struct ggml_threadpool * threadpool);
++
+ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir,
+                                    size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices) {
+     if (n_devices == 0 || devices == nullptr) {
+         LOG_ERROR("Invalid arguments to ggml_backend_rpc_start_server\n");
+         return;
+     }
++#if defined(__linux__)
++    // Best-effort nice boost (silently ignored when running without CAP_SYS_NICE)
++    (void) setpriority(PRIO_PROCESS, 0, -10);
++#endif
+     std::vector<ggml_backend_t> backends;
++    std::vector<std::pair<struct ggml_threadpool *, rpc_ggml_threadpool_free_t>> threadpools;
+     LOG_INFO("Starting RPC server v%d.%d.%d\n",
+         RPC_PROTO_MAJOR_VERSION,
+         RPC_PROTO_MINOR_VERSION,
+@@ -3183,6 +3281,32 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
+             if (ggml_backend_set_n_threads_fn) {
+                 ggml_backend_set_n_threads_fn(backend, n_threads);
+             }
++
++            const char * tp_env = std::getenv("GGML_RPC_THREADPOOL");
++            const bool use_persistent_tp = !tp_env || atoi(tp_env) != 0;
++            if (use_persistent_tp && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && n_threads > 0) {
++                auto tp_new_fn  = (rpc_ggml_threadpool_new_t) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new");
++                auto tp_free_fn = (rpc_ggml_threadpool_free_t) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
++                auto tp_set_fn  = (rpc_ggml_backend_cpu_set_threadpool_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
++                if (tp_new_fn && tp_free_fn && tp_set_fn) {
++                    struct ggml_threadpool_params ttp = ggml_threadpool_params_default((int) n_threads);
++                    const char * poll_env = std::getenv("GGML_RPC_POLL");
++                    ttp.poll = poll_env ? (uint32_t) std::clamp(atoi(poll_env), 0, 100) : 50U;
++                    const char * strict_env = std::getenv("GGML_RPC_STRICT_CPU");
++                    ttp.strict_cpu = strict_env && atoi(strict_env) != 0;
++                    std::string cpu_desc = "default";
++#if defined(__linux__)
++                    cpu_desc = rpc_configure_cpu_affinity_mask(ttp.cpumask, n_threads);
++#endif
++                    struct ggml_threadpool * tp = tp_new_fn(&ttp);
++                    if (tp) {
++                        tp_set_fn(backend, tp);
++                        threadpools.emplace_back(tp, tp_free_fn);
++                        LOG_INFO("  cpu threadpool : persistent (%zu threads, poll=%u, strict=%d, cpus=%s)\n",
++                                 n_threads, ttp.poll, ttp.strict_cpu ? 1 : 0, cpu_desc.c_str());
++                    }
++                }
++            }
+         }
+     }
+ 
+@@ -3220,6 +3344,9 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
+     for (auto backend : backends) {
+         ggml_backend_free(backend);
+     }
++    for (auto & tp_entry : threadpools) {
++        tp_entry.second(tp_entry.first);
++    }
+ }
+ 
+ static const char * ggml_backend_rpc_device_get_name(ggml_backend_dev_t dev) {
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+index 1fb1748..9d4fe3f 100644
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -851,7 +851,19 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
+             return false;
+         }
+         bytes_recv += (size_t)n;
++#if defined(__linux__) && defined(TCP_QUICKACK)
++        if (bytes_recv < size) {
++            int qack = 1;
++            (void) setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &qack, sizeof(qack));
++        }
++#endif
++    }
++#if defined(__linux__) && defined(TCP_QUICKACK)
++    {
++        int qack = 1;
++        (void) setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &qack, sizeof(qack));
+     }
++#endif
+     return true;
+ }
+ 
+@@ -995,6 +1007,30 @@ static bool set_no_delay(sockfd_t sockfd) {
+     int flag = 1;
+     // set TCP_NODELAY to disable Nagle's algorithm
+     int ret = setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, (char *)&flag, sizeof(int));
++#if defined(__linux__)
++#ifdef TCP_QUICKACK
++    (void) setsockopt(sockfd, IPPROTO_TCP, TCP_QUICKACK, (char *)&flag, sizeof(int));
++#endif
++#ifdef SO_BUSY_POLL
++    {
++        int busy_us = 50;
++        (void) setsockopt(sockfd, SOL_SOCKET, SO_BUSY_POLL, (char *)&busy_us, sizeof(int));
++    }
++#endif
++    {
++        const int target_buf = 4 * 1024 * 1024;
++        int cur_buf = 0;
++        socklen_t optlen = sizeof(cur_buf);
++        if (getsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &cur_buf, &optlen) == 0 && cur_buf < target_buf) {
++            (void) setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &target_buf, sizeof(target_buf));
++        }
++        cur_buf = 0;
++        optlen = sizeof(cur_buf);
++        if (getsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &cur_buf, &optlen) == 0 && cur_buf < target_buf) {
++            (void) setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &target_buf, sizeof(target_buf));
++        }
++    }
++#endif
+     return ret == 0;
+ }
+ 

@@ -376,16 +376,18 @@ start_all() {
     if [ -d "${BUNDLE_DIR}-v82" ] && ! adb -s "$dev" shell "grep -qw i8mm /proc/cpuinfo" >/dev/null 2>&1; then
       dev_bundle="${BUNDLE_DIR}-v82"
     fi
-    local local_cpu_size local_vk_size local_rpc_size
+    local local_cpu_size local_vk_size local_rpc_size local_bin_size
     local_cpu_size=$(stat -c%s "$dev_bundle/libggml-cpu.so")
     local_vk_size=$(stat -c%s "$dev_bundle/libggml-vulkan.so")
     local_rpc_size=$(stat -c%s "$dev_bundle/libggml-rpc.so")
+    local_bin_size=$(stat -c%s "$dev_bundle/ggml-rpc-server")
 
-    local r_cpu_size r_vk_size r_rpc_size
+    local r_cpu_size r_vk_size r_rpc_size r_bin_size
     r_cpu_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-cpu.so 2>/dev/null || echo 0" | tr -d '\r')
     r_vk_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-vulkan.so 2>/dev/null || echo 0" | tr -d '\r')
     r_rpc_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-rpc.so 2>/dev/null || echo 0" | tr -d '\r')
-    if [ "$r_cpu_size" != "$local_cpu_size" ] || [ "$r_vk_size" != "$local_vk_size" ] || [ "$r_rpc_size" != "$local_rpc_size" ]; then
+    r_bin_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/ggml-rpc-server 2>/dev/null || echo 0" | tr -d '\r')
+    if [ "$r_cpu_size" != "$local_cpu_size" ] || [ "$r_vk_size" != "$local_vk_size" ] || [ "$r_rpc_size" != "$local_rpc_size" ] || [ "$r_bin_size" != "$local_bin_size" ]; then
       echo "[cluster] Pushing updated RPC bundle ($(basename "$dev_bundle")) to $dev ($model)..."
       adb -s "$dev" shell "mkdir -p $REMOTE_DIR/cache"
       adb -s "$dev" push "$dev_bundle/." "$REMOTE_DIR/" >/dev/null
@@ -402,7 +404,7 @@ start_all() {
     local dev_threads
     dev_threads=$(detect_threads "$dev")
 
-    adb -s "$dev" shell "pkill -f '[g]gml-rpc-server' 2>/dev/null || true; am kill-all 2>/dev/null || true" >/dev/null 2>&1 || true
+    adb -s "$dev" shell "settings put global sem_enhanced_cpu_responsiveness 1 2>/dev/null || true; settings put global restricted_device_performance '0, 0' 2>/dev/null || true; pkill -f '[g]gml-rpc-server' 2>/dev/null || true; am kill-all 2>/dev/null || true" >/dev/null 2>&1 || true
     for _ in $(seq 1 10); do
       adb -s "$dev" shell "pgrep -f '[g]gml-rpc-server'" >/dev/null 2>&1 || break
       sleep 0.5
@@ -411,16 +413,17 @@ start_all() {
     local dev_fit
     dev_fit=$(calc_device_fit_target "$dev")
 
+    local rpc_env="LD_LIBRARY_PATH=$REMOTE_DIR HOME=$REMOTE_DIR XDG_CACHE_HOME=$REMOTE_DIR/cache GGML_RPC_POLL=${RPC_POLL:-50} GGML_RPC_CPUMASK=${RPC_CPUMASK:-off} GGML_RPC_STRICT_CPU=${RPC_STRICT_CPU:-0}"
     if [ -n "$rndis_ip" ]; then
       echo "[cluster] Starting RPC ($RPC_DEVICE -t $dev_threads, fit-target=${dev_fit}MiB) on $dev ($model) -> direct USB RNDIS ${rndis_ip}:50052..."
-      adb -s "$dev" shell "nohup sh -c 'cd $REMOTE_DIR && LD_LIBRARY_PATH=$REMOTE_DIR HOME=$REMOTE_DIR XDG_CACHE_HOME=$REMOTE_DIR/cache exec ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d $RPC_DEVICE -t $dev_threads -c' </dev/null >$REMOTE_DIR/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
+      adb -s "$dev" shell "nohup sh -c 'cd $REMOTE_DIR && $rpc_env exec ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d $RPC_DEVICE -t $dev_threads -c' </dev/null >$REMOTE_DIR/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
       rpc_list+=("${rndis_ip}:50052")
       fit_list+=("$dev_fit")
     else
       local port=$((BASE_RPC_PORT + idx))
       idx=$((idx + 1))
       echo "[cluster] Starting RPC ($RPC_DEVICE -t $dev_threads, fit-target=${dev_fit}MiB) on $dev ($model) -> adb forward 127.0.0.1:$port..."
-      adb -s "$dev" shell "nohup sh -c 'cd $REMOTE_DIR && LD_LIBRARY_PATH=$REMOTE_DIR HOME=$REMOTE_DIR XDG_CACHE_HOME=$REMOTE_DIR/cache exec ./ggml-rpc-server -H 127.0.0.1 -p 50052 -d $RPC_DEVICE -t $dev_threads -c' </dev/null >$REMOTE_DIR/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
+      adb -s "$dev" shell "nohup sh -c 'cd $REMOTE_DIR && $rpc_env exec ./ggml-rpc-server -H 127.0.0.1 -p 50052 -d $RPC_DEVICE -t $dev_threads -c' </dev/null >$REMOTE_DIR/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
       adb -s "$dev" forward "tcp:$port" tcp:50052 >/dev/null
       rpc_list+=("127.0.0.1:$port")
       fit_list+=("$dev_fit")
