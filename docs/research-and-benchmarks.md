@@ -330,3 +330,54 @@ Inspecting `/proc/<pid>/status` on the live Android nodes revealed `Threads: 1` 
 | **Pool 2** (`1× MT6991Z` D9400+) | **`qwen4b-tw-dpo-v2-q4_k_m`** (`tg128`) | `12.30 tok/s` | **`12.72–13.06 tok/s`** (`13.24` peak) | **+3.4% to +6.2% decode** |
 | **Pool 3** (`1× SM8550` S8G2) | **`qwen4b-tw-dpo-v2-q8_0`** (`tg128`) | `7.64–7.91 tok/s` | **`7.96–8.02 tok/s`** | **+1.4% to +5.0% decode** |
 | **Pool 1** (`3× SM8750`) | **`qwen4-35b-tw-ud35-vl-64k`** (`pp2348` / `tg128`) | `40.13` / `7.53–7.90 tok/s` | **`40.48` (`45.5` chunk) / `7.73–8.04 tok/s`** | **Sustained `>8.0 tok/s` decode, faster 2.3K prefill** |
+
+---
+
+## 13. Three-Pillar Architecture Optimization & Qualcomm Hexagon NPU / Adreno OpenCL Over `ggml-rpc`
+
+Building on the persistent RPC threadpool, three structural optimizations ([`patches/rpc-iov-moe-npu.patch`](../patches/rpc-iov-moe-npu.patch), [`scripts/cluster.sh`](../scripts/cluster.sh), [`scripts/ollama-proxy.py`](../scripts/ollama-proxy.py)) plus full `ggml-rpc` enablement for Qualcomm's Hexagon v79 HMX NPU (`HTP0`) and Adreno 830 OpenCL (`GPUOpenCL`) were implemented and benchmarked.
+
+### 13.1 Pillar 1 — Dynamic Heterogeneous Scheduler (`cluster.sh` + `ollama-proxy.py`)
+1. **Host USB/PCIe Topology & SoC Bandwidth Device Ranking (`rank_heterogeneous_devices`)**:
+   - Sorting solely by raw `MemTotal` placed a `15,102 MiB` `SM8750` plugged into the Renesas card behind a 4-hop Pericom PCIe Gen2 (`5 GT/s`) switch at `RPC0`, ahead of two `15,101` / `15,090 MiB` `SM8750` nodes plugged into the native AMD B650 `20 Gbps` USB 3.2 root hub (`0c:00.0`).
+   - Scoring each ADB node by `(RAM_Tier_GiB, SoC_Compute_BW_Score, Host_USB32_Topology_Score, MemTotal_MiB)` places both native AMD `20 Gbps` USB 3.2 `SM8750` nodes at `RPC0, RPC1` (so 2-phone `gemma-4-26b-a4b-it` executes with **zero packets crossing the PCIe Gen2 switch**) and deterministically ranks `MT6991Z` (`ARMv9.2 I8MM`, `~13 tok/s`) ahead of `SM8550` (`ARMv9.0`, `~8 tok/s`) within the `12 GB` tier.
+2. **Pagecache-Immune `fit-target` Calculation (`calc_device_fit_target`)**:
+   - `ggml-rpc-server -c` populates ~5 GiB of clean file pagecache (`Inactive(file)`), causing Android's `MemAvailable` watermark heuristic to under-report reclaimable memory by ~1.6 GiB (`fit-target` inflating from `3800` to `4397–5457 MiB` and spilling MoE layers to host CPU). Measuring true non-evictable RAM (`MemTotal - (MemFree + Buffers + Cached + SReclaimable - Shmem) + 1100`, floored at `3800 MiB`) keeps all 548 repacked tensors of `qwen4-35b-tw-ud35-vl-64k` 100% resident on the 3 `SM8750` phones (`3.3–4.4 GiB` `MemAvailable` headroom per phone).
+3. **Runtime Complexity + ETA Load-Aware Proxy Router (`model="auto"` / `"fast"`, `/_proxy/scheduler`)**:
+   - Atomically tracks per-pool `inflight` leases and live EWMA `tok/s` across all 4 resident model pools. `auto` routes long-context, tool-calling, code/architecture, and flagship vision tasks to Pool 1 (`3× SM8750`), while `fast` and short bursts fan out across idle resident pools (`Pool 2` → `Pool 4` → `Pool 3`) in sub-millisecond atomic leases.
+   - **Measured 4-Pool Concurrent Throughput**: Submitting 4 simultaneous requests (`1× auto` code + `3× fast` text) executes across all 6 Android devices in parallel (`8.13 + 12.74 + 9.04 + 7.98 =` **`37.89 tok/s` aggregate decode throughput**, **4.7×** single-pool decode and **1.77×** lower tail latency).
+
+### 13.2 Pillar 2 — RPC Latency Reduction (`transport.cpp`, `ggml-rpc.cpp`, Host Zen 4 `libggml-rpc.so`)
+1. **Scatter-Gather `sendmsg` / `recvmsg` Coalescing (`send_iov` / `recv_iov`, Zero Wire-Protocol Change)**:
+   - With `TCP_NODELAY=1`, upstream `send_rpc_cmd_payload` issued 3–4 separate `send()` syscalls (`1 B` cmd + `8 B` size + header + payload) and `send_msg` / `recv_msg` issued 2 separate syscalls, fragmenting every RPC op into 2–4 separate TCP segments and USB RNDIS URBs. Coalescing via `::sendmsg` / `::recvmsg` `struct iovec` transmits each command or response in **1 single TCP/RNDIS frame** and halves `TCP_QUICKACK` syscalls.
+2. **Lock-Free `message_queue::try_pop` + Adaptive Host `rpc_dispatcher` Spin (`-march=znver4 -flto`)**:
+   - Upstream only enabled `busy_spin_users` in `-sm tensor`, forcing all 6 host `rpc_dispatcher` threads into `futex` sleep/wake on every `-sm layer` RPC hop, and used `std::this_thread::yield()` syscall instead of x86 `PAUSE` (`__builtin_ia32_pause()`). Adding an atomic `approx_size` fast-path + 100 ms active-window `PAUSE` spin (`GGML_RPC_HOST_SPIN=1`, dropping to `0.0%` CPU after 100 ms idle) eliminates host dispatcher wakeup jitter.
+
+### 13.3 Pillar 3 — MoE Expert Optimization (`ggml-cpu/repack.cpp::forward_mul_mat_id` & `ggml-cpu.c`)
+1. **Block-Parallel `src1` Quantization in Decode**: Upstream `for (i11 = ith; i11 < ne11; i11 += nth)` ran single-threaded (`ith == 0` only) whenever `ne11 == 1` (`ffn_gate_exps` / `ffn_up_exps`), leaving 5 of 6 cores idle before `ggml_barrier`. Splitting `ne10` blocks (`qk = 32` / `256`) across all `nth` threads parallelizes `from_float` 6×.
+2. **Compact Sorted `active_experts` + Flattened 64B-Aligned Dynamic Heterogeneous Work-Stealing**: Instead of scanning all 256 experts and statically splitting `ne01 = 512` into `512 / 6 = 85`-float unaligned slices (causing mid-cache-line false sharing and forcing `4.47 GHz` Oryon Prime cores to wait for `3.53 GHz` cores on every expert), `ith == 0` builds a sorted `active_experts[0..n_active-1]` (`<= 8`) list and flattens `(expert_idx, 32/64-row tile)` across `ggml_threadpool_chunk_add`, with next-expert `__builtin_prefetch`.
+3. **4-Token ARM `I8MM` `GEMM` in MoE Prefill**: When an active expert receives `>= 4` tokens during prefill, threads pack groups of 4 routed `src1` rows via NEON `ggml_quantize_mat_t` and execute `gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>` into an L1-resident `float tile_dst[4 * 64]` stack buffer before scattering to `dst`, cutting weight memory reads by **4×**.
+   - **Measured Impact on `gemma-4-26b-a4b-it` (`2× Native USB 3.2 SM8750`)**: `2.9K`-token MoE prefill jumped **`61.58 → 70.42 tok/s` (+14.4%)**, `2.9K`-context decode rose **`9.19–9.39 → 9.99 tok/s` (+6.4% to +8.7%)**, and short decode reached **`12.91 tok/s`**.
+
+### 13.4 Qualcomm Hexagon v79 HMX NPU (`HTP0`) & Adreno 830 OpenCL (`GPUOpenCL`) Over `ggml-rpc`
+
+#### Why Upstream `ggml-rpc` Failed on `OpenCL` & `Hexagon` — And the `ggml-rpc.cpp` Fix
+1. **Ephemeral `tensor->extra` Destruction (`rpc_server::init_tensor` line 2505)**: Upstream `rpc_server` explicitly rejected backends populating `tensor->extra` and recreated fresh `ggml_tensor` structs (`extra = nullptr`) on every RPC command, losing OpenCL's `ggml_tensor_extra_cl*` SOA sub-buffers (`GGML_ASSERT(extra)` crash) and Hexagon's `HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED | HTP_TENSOR_LOWERED_F16` bitflags.
+2. **Chunked `16 MiB` `set_tensor` & Skipped `get_alloc_size` (`ne[0] % 512 == 0`)**: OpenCL `GGML_OPENCL_SOA_Q` requires `+4 * alignment` carve slack on **all** quantized tensors and asserts single-shot `offset == 0 && size == ggml_nbytes(tensor)` uploads; Hexagon `opt_rt_repack` pads tiled weights to `32×32` and requires `GGML_BACKEND_BUFFER_USAGE_COMPUTE` vs `WEIGHTS` tagging.
+3. **Fix in [`patches/rpc-iov-moe-npu.patch`](../patches/rpc-iov-moe-npu.patch)**: Added server-side `persisted_extras` & `post_compute_extras` maps, automatic `WEIGHTS`/`COMPUTE` buffer usage inference, single-shot non-CPU `set_tensor` buffering, and layout-cached `get_alloc_size` queries for all static/quantized tensors — compiled as a drop-in `libggml-rpc.so` compatible with upstream `llama-b13743-bin-android-arm64-snapdragon.tar.gz` (`libggml-hexagon.so` + signed `libggml-htp-v79.so` + `libggml-opencl.so` + `libadreno-opencl-kernels.so`, **no root and no Hexagon SDK required**).
+
+#### Empirical `SM8750` Benchmarks: Native On-Device vs. Over USB RNDIS `ggml-rpc`
+
+| Model (`SM8750` Galaxy Z TriFold) | Backend & Execution Path | Prefill `pp128` | Decode `tg64` / Live HTTP | Usable Memory Limit & Production Fit |
+| :--- | :--- | :---: | :---: | :--- |
+| **`gemma-4-e2b-it` (`2.63 GiB` `Q4_0`)** | **Hexagon v79 HMX NPU (`HTP0`) — Native On-Device** | **`3,842.55 tok/s`** | **`40.23 tok/s`** (`tg32`) | 32-bit cDSP `DMA64=off` `vmem ≈ 3.18 GiB` (`~2.8 GiB` model max) |
+| **`gemma-4-e2b-it` (`2.63 GiB` `Q4_0`)** | **Hexagon v79 HMX NPU (`HTP0`) — Over USB RNDIS `ggml-rpc`** | **`1,311.95 tok/s`** | **`27.71 tok/s`** (`26.98` HTTP) | **5.1× faster prefill & +11% decode** vs Oryon CPU RPC; verified coherent `繁體中文` |
+| **`gemma-4-e2b-it` (`2.63 GiB` `Q4_0`)** | **Adreno 830 `GPUOpenCL` (`SOA_Q`) — Native On-Device** | **`1,017.54 tok/s`** | **`31.22 tok/s`** (`tg32`) | `6,527 MiB` usable OpenCL VRAM/phone (`1,024 MiB` max single buffer) |
+| **`gemma-4-e2b-it` (`2.63 GiB` `Q4_0`)** | **Adreno 830 `GPUOpenCL` (`SOA_Q`) — Over USB RNDIS `ggml-rpc`** | **`740.37 tok/s`** | **`20.17–21.62 tok/s`** (`19.50` HTTP) | **3.0× faster prefill** than Oryon CPU RPC & **3.5× faster** than Adreno Vulkan |
+| **`gemma-4-e2b-it` (`2.63 GiB` `Q4_0`)** | Oryon CPU `KleidiAI I8MM` (`-t 6`) — Over USB RNDIS `ggml-rpc` | `244.0–274.8 tok/s` | `24.87 tok/s` | Full **`15.1 GiB` RAM/phone** (`45.3 GiB` across 3 phones) |
+| **`qwen4b-tw-dpo-v2-q4_k_m` (`2.54 GiB`)** | **Hexagon v79 HMX NPU (`HTP0`) — Over USB RNDIS `ggml-rpc`** | **`974.18 tok/s`** | **`17.26 tok/s`** | **12.0× faster prefill** (`81.39 → 974.18`) & faster decode than Oryon CPU (`16.97`) |
+
+**When to Use `HTP0` / `GPUOpenCL` vs. `Oryon CPU KleidiAI`**:
+- **For `≤ 2.8 GiB` single-phone models (`Gemma-4-E2B`, `Qwen-4B Q4_K_M`) on `SM8750`/`SM8550`**: **`RPC_DEVICE=HTP0`** is a massive win (**5×–12× faster prefill** up to `1,312 tok/s` over RPC and **+2% to +11% faster decode** up to `27.7 tok/s` while leaving the ARM CPU completely idle).
+- **For `≤ 6.5 GiB/phone` models**: **`RPC_DEVICE=GPUOpenCL`** completely outperforms Vulkan (`3.5×` faster) and delivers `3×` faster prefill than CPU, though Oryon `KleidiAI I8MM` slightly edges OpenCL on single-token decode (`24.87` vs `21.62 tok/s`) over RPC.
+- **For large `13.6–35+ GB` flagship models (`Qwen4-35B-TW-UD35-VL` at `34.1 GiB` + `128K` KV)**: Because Hexagon v79 uses a 32-bit cDSP address space (`DMA64 disabled`, `max_vmem = 3.18 GiB` per phone = `~8.4 GiB` max across 3 phones) and Android's OpenCL driver caps global memory at `6.5 GiB/phone` (`19.5 GiB` across 3 phones), `34.1 GiB` `Qwen4-35B` cannot fit purely inside `HTP0` or `GPUOpenCL`; **`Oryon CPU KleidiAI + MoE Work-Stealing` (`45.3 GiB` across 3 phones)** remains the optimal default production backend for the `3 + 1 + 1 + 1` 4-model resident cluster.

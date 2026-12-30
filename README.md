@@ -71,10 +71,14 @@ All measurements collected end-to-end against `llama-server` (`b13743`) across t
 | **`qwen4-35b-tw-dpo-v2`** | 3 phones, USB RNDIS, **Oryon CPU `-t 6` + `-fa on`** (`32K ctx`) | **`10.78–35.02 tok/s`** | **`5.84–7.28 tok/s`** | **12–16×** prefill, **5–6×** gen vs initial |
 | **`qwen4-35b-tw-dpo-v2`** | Same + **built-in MTP speculative decoding** (`draft-mtp`, `n-max 1`) | `9.77 tok/s` | **`7.27 tok/s`** (live) | +11% vs same config without MTP |
 | **`qwen4-35b-tw-dpo-v2`** | Same + **KleidiAI + ARM `I8MM` RPC Weight Repack** | **`47.38 tok/s`** (`pp64`) | **`7.28 tok/s`** | **+37%** prefill, 485 tensors repacked |
-| **`qwen4-35b-tw-ud35-vl-64k`** (34.1 GB `UD-Q4_K_XL` + VL) | 3 phones, **KleidiAI + `I8MM` + MTP + `Q8_0` KV + Persistent RPC Pool + `7.4-zen4`** (`128K ctx`) | **`40.48 tok/s`** (`pp2348`, `45.5` peak) | **`7.73–8.04 tok/s`** (`8.34` peak) | **2× context (`128K`)**, **>8 tok/s** sustained, **3.6× faster** Turn-2 rollback TTFT |
-| **`gemma-4-26b-a4b-it`** (13.6 GB QAT `Q4_0` MoE + VL) | **2 phones (`RPC0,RPC1` `SM8750`)**, **KleidiAI + `Q8_0` KV + `ub=128` + Persistent RPC Pool** (`128K ctx`) | **`61.58–77.11 tok/s`** (`pp2783`/`pp256`) | **`12.72–12.90 tok/s`** (`9.19` @ 2.8K) | **+18.5% faster** decode (`10.73 → 12.72`), **14.5–15×** Turn-2 rollback TTFT (`2.36s`), `128K` ctx |
+| **`qwen4-35b-tw-ud35-vl-64k`** (34.1 GB `UD-Q4_K_XL` + VL) | 3 phones, **KleidiAI + `I8MM` + MTP + `Q8_0` KV + Persistent Pool + IOV/MoE Patch + `7.4-zen4`** (`128K ctx`) | **`38.50–40.48 tok/s`** (`pp2K+`, `45.5` peak) | **`7.10–8.13 tok/s`** (`8.34` peak) | **2× context (`128K`)**, **>8.1 tok/s** on code/MTP, **548 tensors repacked** |
+| **`gemma-4-26b-a4b-it`** (13.6 GB QAT `Q4_0` MoE + VL) | **2 native-USB3.2 phones (`RPC0,RPC1` `SM8750`)**, **MoE 4-Row `GEMM` + Work-Stealing + `sendmsg` IOV** (`128K ctx`) | **`70.42–77.11 tok/s`** (`pp2898`/`pp256`) | **`12.76–12.91 tok/s`** (**`9.99` @ 2.9K**) | **+14.4% faster 2.9K prefill** (`61.58 → 70.42`), **10.0 tok/s @ 2.9K ctx** (+20% vs pre-phone-patch `10.73`) |
+| **4-Pool Parallel (`auto` + 3× `fast`)** | **All 6 devices active simultaneously** (`Pool 1 35B` + `Pool 2 4B` + `Pool 4 E2B` + `Pool 3 4B Q8_0`) | Concurrent multi-pool | **`37.89 tok/s` aggregate** (`8.13+12.74+9.04+7.98`) | **4.7× cluster decode throughput** via ETA-optimal heterogeneous proxy router |
+| **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 phone (`SM8750`)**, **Qualcomm Hexagon v79 HMX NPU (`HTP0`) over patched `ggml-rpc`** | **`1,311.95 tok/s`** (`pp128`) | **`27.71 tok/s`** (`26.98` HTTP) | **5.1× faster RPC prefill & +11% decode** vs Oryon CPU RPC (`3,842.6` / `40.23` native on-device; `<= 2.8 GiB` cDSP vmem) |
+| **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 phone (`SM8750`)**, **Adreno 830 OpenCL (`GPUOpenCL` SOA) over patched `ggml-rpc`** | **`740.37 tok/s`** (`pp128`) | **`20.17–21.62 tok/s`** | **3.5× faster** than Adreno Vulkan (`6.5 GiB` usable VRAM/phone, `1 GiB` max buffer) |
 | **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 phone (`RPC0` `SM8750`)**, **KleidiAI `I8MM` Repack** (`-t 6`) | **`244.02–274.82 tok/s`** (`pp256`) | **`24.87 tok/s`** | 100% `CPU_KLEIDIAI` (275 tensors repacked) |
 | **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 tablet (`RPC5` `SM8250` S865+)**, **KleidiAI `DotProd` + Persistent Pool** (`-t 4`) | **`103.18 tok/s`** (`pp64`) | **`8.88–9.14 tok/s`** | **+13% to +26%** faster with persistent threadpool (Pool 4 resident) |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** (2.7 GB Dense) | **1 phone (`SM8750`)**, **Qualcomm Hexagon v79 HMX NPU (`HTP0`) over patched `ggml-rpc`** | **`974.18 tok/s`** (`pp128`) | **`17.26 tok/s`** | **12.0× faster RPC prefill** (`81.39 → 974.18 tok/s`) & faster decode while Oryon CPU idles |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** (2.7 GB Dense) | 2 phones, `adb forward`, Vulkan | `2.33 tok/s` | `3.44 tok/s` | Cross-phone split overhead |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | 2 phones, USB RNDIS, Vulkan | `3.61 tok/s` | `3.88 tok/s` | |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 phone pinned (`RPC0`)**, USB RNDIS, **Oryon CPU `-t 6`** | **`21.57–54.92 tok/s`** | **`15.86 tok/s`** | **4.6×** gen (faster than host 8600G CPU!) |
@@ -151,11 +155,17 @@ Disables non-essential Samsung/Google background packages (`pm disable-user --us
 
 # Override options on the fly:
 REASONING=on ~/llama-rpc/cluster.sh restart          # Re-enable thinking globally
+RPC_DEVICE=HTP0 ~/llama-rpc/cluster.sh restart       # Use Qualcomm Hexagon v79 HMX NPU (for <=2.8 GiB single-node models)
+RPC_DEVICE=GPUOpenCL ~/llama-rpc/cluster.sh restart  # Use Adreno 830 OpenCL SOA kernels (for <=6.5 GiB/phone models)
 RPC_DEVICE=Vulkan0 ~/llama-rpc/cluster.sh restart    # Switch back to Adreno 830 Vulkan
 CTX_SIZE=65536 ~/llama-rpc/cluster.sh restart        # Adjust context window (default: 131072)
 KV_CACHE_TYPE=f16 ~/llama-rpc/cluster.sh restart     # Override KV cache type (default: q8_0)
 USE_RNDIS=0 ~/llama-rpc/cluster.sh restart           # Force adb forward fallback
 ```
+
+Virtual dynamic scheduler models exposed on `:11434` (`/v1/chat/completions`, `/api/chat`, `/api/generate`):
+- **`model="auto"` (`allm-auto`)**: Complexity + ETA router — sends long-context, code/architecture, tool-calling, and flagship vision prompts to **Pool 1** (`3× SM8750`), while offloading short text/concurrent bursts to the lowest-ETA idle fast pool (`Pool 2` → `Pool 4` → `Pool 3`).
+- **`model="fast"` (`allm-fast`)**: Atomic least-loaded balancer fanning concurrent requests out across all resident fast pools in parallel (`GET /_proxy/scheduler` for live per-pool EWMA `tok/s` and routing telemetry).
 
 ### 4. Monitoring Dashboard
 `cluster.sh start` also launches [`scripts/dashboard.py`](scripts/dashboard.py) (stdlib only, polls every 2 s):
@@ -220,6 +230,8 @@ The browser page also stops fetching while its tab is hidden. Measured on 3 phon
 - [`scripts/tune-host.sh`](scripts/tune-host.sh) — Optional one-time Linux host `systemd-networkd` (`Driver=rndis_host` route/DNS isolation, `RequiredForOnline=no`) and low-latency USB RNDIS TCP `sysctl` setup (`tcp_slow_start_after_idle=0`, `busy_poll=50`).
 - [`bench/spec_bench.py`](bench/spec_bench.py) — Starts a temporary `llama-server` per config and measures prefill/decode speed and draft acceptance (used for the speculative decoding experiments).
 - [`patches/rpc-kleidiai-repack.patch`](patches/rpc-kleidiai-repack.patch) — Server-side lazy weight repacking in `ggml-rpc.cpp` enabling ARM KleidiAI (`I8MM`) and `CPU_REPACK` (`I8MM` 8×8/4×8, including 3D `MUL_MAT_ID` MoE experts) over RPC without heap corruption or wire-protocol changes.
+- [`patches/rpc-threadpool-quickack.patch`](patches/rpc-threadpool-quickack.patch) — Persistent `ggml_threadpool` (`poll=50`) in `ggml-rpc-server` plus phone-side userspace `TCP_QUICKACK` re-arming and `SO_BUSY_POLL=50`.
+- [`patches/rpc-iov-moe-npu.patch`](patches/rpc-iov-moe-npu.patch) — `sendmsg`/`recvmsg` scatter-gather `rpc_iovec` coalescing, lock-free adaptive host `rpc_dispatcher` spin (`PAUSE`), MoE `MUL_MAT_ID` block-parallel quantization + 64B-aligned dynamic work-stealing + 4-row Prefill `GEMM`, and server-side `tensor->extra` persistence enabling **Qualcomm Hexagon NPU (`HTP0`) & Adreno OpenCL (`GPUOpenCL`) over `ggml-rpc`**.
 - [`patches/vulkan-qualcomm-mmvq.patch`](patches/vulkan-qualcomm-mmvq.patch) — 1-line `ggml-vulkan.cpp` patch enabling Qualcomm `int dot` MMVQ to avoid Adreno 830 `mul_mat_vec_q4_k` pipeline creation failures.
 - [`patches/linux-7.5-x86-mm-remove-zapped-entry-checks.patch`](patches/linux-7.5-x86-mm-remove-zapped-entry-checks.patch) — Upstream Linux 7.5 `x86/mm` patch (`commit 909bdfd52e61`, 67 deletions) eliminating empty `arch_check_zapped_pte*` SafeRET branch mispredictions during `munmap()` / `MADV_DONTNEED` on AMD Zen 1–4 hosts.
 - [`docs/research-and-benchmarks.md`](docs/research-and-benchmarks.md) — Full debugging & performance engineering report (OpenCL vs Vulkan vs Oryon CPU profiling, USB/PCIe analysis, Android 16 vs 17 comparison, MoE vs Dense findings).

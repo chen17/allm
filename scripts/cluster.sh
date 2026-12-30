@@ -4,6 +4,7 @@ set -euo pipefail
 BASE_DIR="$HOME/llama-rpc"
 HOST_DIR="$BASE_DIR/host"
 BUNDLE_DIR="$BASE_DIR/phone-bundle-vk"
+SNAPDRAGON_BUNDLE_DIR="$BASE_DIR/phone-bundle-snapdragon"
 MODELS_DIR="${MODELS_DIR:-$BASE_DIR/models}"
 PRESET_FILE="$BASE_DIR/models-preset.ini"
 SERVER_LOG="$BASE_DIR/server.log"
@@ -116,16 +117,63 @@ detect_threads() {
   fi
 }
 
-# Sort devices by physical RAM (MemTotal) descending so --fit's greedy RPC0..RPCn fill
-# always saturates the highest-RAM flagship devices first before spilling to smaller nodes.
-sort_devices_by_ram() {
-  local dev mem
-  for dev in "$@"; do
-    if timeout 4 adb -s "$dev" shell "echo ok" >/dev/null 2>&1; then
-      mem=$(adb -s "$dev" shell "awk '/^MemTotal:/ {print \$2}' /proc/meminfo 2>/dev/null || echo 0" 2>/dev/null | tr -d '\r' || echo 0)
-      printf "%s %s\n" "${mem:-0}" "$dev"
+# Score host USB/PCIe topology for an ADB device (prefers CPU/chipset-direct 10G/20G USB 3.2 root hubs
+# over add-in cards behind multi-hop PCIe Gen2 switches or USB 2.0 ports).
+host_usb_topology_score() {
+  local dev="$1"
+  local usb_tag bus_port bus_num dev_spd=480 root_spd=480 pci_hops=2
+  usb_tag=$(adb devices -l 2>/dev/null | awk -v d="$dev" '$1==d {for (i=1;i<=NF;i++) if ($i ~ /^usb:/) {sub(/^usb:/,"",$i); print $i; exit}}')
+  if [ -n "$usb_tag" ]; then
+    bus_port="$usb_tag"
+    bus_num="${bus_port%%-*}"
+    if [ -r "/sys/bus/usb/devices/${bus_port}/speed" ]; then
+      dev_spd=$(cat "/sys/bus/usb/devices/${bus_port}/speed" 2>/dev/null || echo 480)
     fi
-  done | sort -rn | awk '{print $2}'
+    if [ -r "/sys/bus/usb/devices/usb${bus_num}/speed" ]; then
+      root_spd=$(cat "/sys/bus/usb/devices/usb${bus_num}/speed" 2>/dev/null || echo "$dev_spd")
+    fi
+    if [ -e "/sys/bus/usb/devices/usb${bus_num}" ]; then
+      local realp
+      realp=$(readlink -f "/sys/bus/usb/devices/usb${bus_num}" 2>/dev/null || true)
+      if [ -n "$realp" ]; then
+        pci_hops=$(echo "$realp" | grep -oE '/0000:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9]' | wc -l)
+      fi
+    fi
+  fi
+  local score=$(( root_spd + dev_spd - pci_hops * 2000 ))
+  [ "$score" -lt 0 ] && score=0
+  echo "$score"
+}
+
+# Rank heterogeneous Android devices by (RAM_tier_GiB, SoC_Compute_BW_Score, Host_USB32_Topology_Score, MemTotal_MiB)
+# so flagship native-USB3.2 nodes always lead RPC0..RPC1, and higher-bandwidth SoCs (e.g. ARMv9.2 I8MM) rank ahead
+# of slower SoCs within the same RAM tier.
+rank_heterogeneous_devices() {
+  local dev usb_score hw mem_kb i8mm max_khz sum_big_mhz mem_mib ram_tier bw_score
+  for dev in "$@"; do
+    if timeout 4 adb -s "$dev" shell "echo ok" </dev/null >/dev/null 2>&1; then
+      usb_score=$(host_usb_topology_score "$dev")
+      hw=$(adb -s "$dev" shell '
+        mem=$(awk "/^MemTotal:/ {print \$2}" /proc/meminfo 2>/dev/null || echo 0)
+        i8=0
+        grep -qwi i8mm /proc/cpuinfo 2>/dev/null && i8=1
+        maxf=0
+        sumb=0
+        for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
+          [ -r "$f" ] || continue
+          v=$(cat "$f" 2>/dev/null || echo 0)
+          [ "$v" -gt "$maxf" ] && maxf="$v"
+          [ "$v" -gt 2200000 ] && sumb=$((sumb + v / 1000))
+        done
+        printf "%s %s %s %s\n" "${mem:-0}" "$i8" "$maxf" "$sumb"
+      ' </dev/null 2>/dev/null | tr -d '\r' || echo "0 0 0 0")
+      read -r mem_kb i8mm max_khz sum_big_mhz <<< "$hw"
+      mem_mib=$(( ${mem_kb:-0} / 1024 ))
+      ram_tier=$(( (mem_mib + 1024) / 2048 * 2 ))
+      bw_score=$(( (${max_khz:-0} / 1000) * (100 + 35 * ${i8mm:-0}) / 100 + (${sum_big_mhz:-0} / 10) ))
+      printf "%04d %06d %06d %06d %s\n" "$ram_tier" "$bw_score" "${usb_score:-0}" "$mem_mib" "$dev"
+    fi
+  done | sort -rn | awk '{print $5}'
 }
 
 calc_device_fit_target() {
@@ -135,16 +183,33 @@ calc_device_fit_target() {
     return
   fi
   local stats
-  stats=$(adb -s "$dev" shell "awk '/^MemTotal:/ {t=\$2} /^MemAvailable:/ {a=\$2} END {printf \"%d %d\n\", t/1024, a/1024}' /proc/meminfo 2>/dev/null" 2>/dev/null | tr -d '\r' || true)
-  local total_mib avail_mib
+  # Compute true non-evictable OS/driver memory (excluding clean file pagecache from RPC weight cache files,
+  # which Android MemAvailable under-counts due to watermarks even though it is immediately reclaimable).
+  stats=$(adb -s "$dev" shell '
+    awk "
+      /^MemTotal:/     {t=\$2}
+      /^MemFree:/      {f=\$2}
+      /^Buffers:/      {b=\$2}
+      /^Cached:/       {c=\$2}
+      /^SReclaimable:/ {sr=\$2}
+      /^Shmem:/        {sh=\$2}
+      END {
+        evictable = f + b + c + sr - sh
+        if (evictable < 0) evictable = 0
+        used = int((t - evictable) / 1024)
+        printf \"%d %d\n\", int(t/1024), used
+      }
+    " /proc/meminfo 2>/dev/null
+  ' </dev/null 2>/dev/null | tr -d '\r' || true)
+  local total_mib used_mib
   total_mib=$(echo "$stats" | awk '{print $1}')
-  avail_mib=$(echo "$stats" | awk '{print $2}')
-  if [ -z "$total_mib" ] || [ "$total_mib" -le 0 ] || [ -z "$avail_mib" ] || [ "$avail_mib" -le 0 ]; then
+  used_mib=$(echo "$stats" | awk '{print $2}')
+  if [ -z "$total_mib" ] || [ "$total_mib" -le 0 ] || [ -z "$used_mib" ] || [ "$used_mib" -lt 0 ]; then
     echo "$FIT_TARGET"
     return
   fi
-  # ggml-cpu reports MemTotal as free; reserve (MemTotal - MemAvailable) + MIN_FREE_AVAIL_MIB
-  local needed=$((total_mib - avail_mib + MIN_FREE_AVAIL_MIB))
+  local safety_mib=$(( MIN_FREE_AVAIL_MIB > 1100 ? 1100 : MIN_FREE_AVAIL_MIB ))
+  local needed=$(( used_mib + safety_mib ))
   if [ "$needed" -gt "$FIT_TARGET" ]; then
     echo "$needed"
   else
@@ -361,7 +426,7 @@ start_all() {
     echo "[cluster] ERROR: No ADB devices detected." >&2
     exit 1
   fi
-  all_devs=$(sort_devices_by_ram $raw_devs)
+  all_devs=$(rank_heterogeneous_devices $raw_devs)
 
   for dev in $all_devs; do
     if ! timeout 4 adb -s "$dev" shell "echo ok" >/dev/null 2>&1; then
@@ -373,27 +438,36 @@ start_all() {
     model=$(adb -s "$dev" shell "getprop ro.product.model" 2>/dev/null | tr -d '\r')
 
     local dev_bundle="$BUNDLE_DIR"
-    if [ -d "${BUNDLE_DIR}-v82" ] && ! adb -s "$dev" shell "grep -qw i8mm /proc/cpuinfo" >/dev/null 2>&1; then
+    local dev_rpc_device="$RPC_DEVICE"
+    local dev_remote_dir="$REMOTE_DIR"
+    if [[ "$RPC_DEVICE" == *HTP* || "$RPC_DEVICE" == *OpenCL* ]]; then
+      if [ -d "$SNAPDRAGON_BUNDLE_DIR" ] && adb -s "$dev" shell "test -r /vendor/lib64/libcdsprpc.so" </dev/null >/dev/null 2>&1; then
+        dev_bundle="$SNAPDRAGON_BUNDLE_DIR"
+        dev_remote_dir="/data/local/tmp/llama-rpc-qcom"
+      else
+        echo "[cluster] INFO: $dev ($model) lacks Snapdragon HTP/OpenCL bundle or driver; falling back to CPU."
+        dev_rpc_device="CPU"
+      fi
+    fi
+    if [ "$dev_bundle" = "$BUNDLE_DIR" ] && [ -d "${BUNDLE_DIR}-v82" ] && ! adb -s "$dev" shell "grep -qw i8mm /proc/cpuinfo" </dev/null >/dev/null 2>&1; then
       dev_bundle="${BUNDLE_DIR}-v82"
     fi
-    local local_cpu_size local_vk_size local_rpc_size local_bin_size
+    local local_cpu_size local_rpc_size local_bin_size
     local_cpu_size=$(stat -c%s "$dev_bundle/libggml-cpu.so")
-    local_vk_size=$(stat -c%s "$dev_bundle/libggml-vulkan.so")
     local_rpc_size=$(stat -c%s "$dev_bundle/libggml-rpc.so")
     local_bin_size=$(stat -c%s "$dev_bundle/ggml-rpc-server")
 
-    local r_cpu_size r_vk_size r_rpc_size r_bin_size
-    r_cpu_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-cpu.so 2>/dev/null || echo 0" | tr -d '\r')
-    r_vk_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-vulkan.so 2>/dev/null || echo 0" | tr -d '\r')
-    r_rpc_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/libggml-rpc.so 2>/dev/null || echo 0" | tr -d '\r')
-    r_bin_size=$(adb -s "$dev" shell "stat -c%s $REMOTE_DIR/ggml-rpc-server 2>/dev/null || echo 0" | tr -d '\r')
-    if [ "$r_cpu_size" != "$local_cpu_size" ] || [ "$r_vk_size" != "$local_vk_size" ] || [ "$r_rpc_size" != "$local_rpc_size" ] || [ "$r_bin_size" != "$local_bin_size" ]; then
+    local r_cpu_size r_rpc_size r_bin_size
+    r_cpu_size=$(adb -s "$dev" shell "stat -c%s $dev_remote_dir/libggml-cpu.so 2>/dev/null || echo 0" </dev/null | tr -d '\r')
+    r_rpc_size=$(adb -s "$dev" shell "stat -c%s $dev_remote_dir/libggml-rpc.so 2>/dev/null || echo 0" </dev/null | tr -d '\r')
+    r_bin_size=$(adb -s "$dev" shell "stat -c%s $dev_remote_dir/ggml-rpc-server 2>/dev/null || echo 0" </dev/null | tr -d '\r')
+    if [ "$r_cpu_size" != "$local_cpu_size" ] || [ "$r_rpc_size" != "$local_rpc_size" ] || [ "$r_bin_size" != "$local_bin_size" ]; then
       echo "[cluster] Pushing updated RPC bundle ($(basename "$dev_bundle")) to $dev ($model)..."
-      adb -s "$dev" shell "mkdir -p $REMOTE_DIR/cache"
-      adb -s "$dev" push "$dev_bundle/." "$REMOTE_DIR/" >/dev/null
-      adb -s "$dev" shell "chmod +x $REMOTE_DIR/ggml-rpc-server"
+      adb -s "$dev" shell "mkdir -p $dev_remote_dir/cache" </dev/null
+      adb -s "$dev" push "$dev_bundle/." "$dev_remote_dir/" </dev/null >/dev/null
+      adb -s "$dev" shell "chmod +x $dev_remote_dir/ggml-rpc-server" </dev/null
     else
-      adb -s "$dev" shell "mkdir -p $REMOTE_DIR/cache"
+      adb -s "$dev" shell "mkdir -p $dev_remote_dir/cache" </dev/null
     fi
 
     local rndis_ip=""
@@ -413,17 +487,17 @@ start_all() {
     local dev_fit
     dev_fit=$(calc_device_fit_target "$dev")
 
-    local rpc_env="LD_LIBRARY_PATH=$REMOTE_DIR HOME=$REMOTE_DIR XDG_CACHE_HOME=$REMOTE_DIR/cache GGML_RPC_POLL=${RPC_POLL:-50} GGML_RPC_CPUMASK=${RPC_CPUMASK:-off} GGML_RPC_STRICT_CPU=${RPC_STRICT_CPU:-0}"
+    local rpc_env="ADSP_LIBRARY_PATH=$dev_remote_dir LD_LIBRARY_PATH=$dev_remote_dir HOME=$dev_remote_dir XDG_CACHE_HOME=$dev_remote_dir/cache GGML_HEXAGON_MBUF=${HEXAGON_MBUF:-1024M:1024M:2400M} GGML_RPC_POLL=${RPC_POLL:-50} GGML_RPC_CPUMASK=${RPC_CPUMASK:-off} GGML_RPC_STRICT_CPU=${RPC_STRICT_CPU:-0}"
     if [ -n "$rndis_ip" ]; then
-      echo "[cluster] Starting RPC ($RPC_DEVICE -t $dev_threads, fit-target=${dev_fit}MiB) on $dev ($model) -> direct USB RNDIS ${rndis_ip}:50052..."
-      adb -s "$dev" shell "nohup sh -c 'cd $REMOTE_DIR && $rpc_env exec ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d $RPC_DEVICE -t $dev_threads -c' </dev/null >$REMOTE_DIR/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
+      echo "[cluster] Starting RPC ($dev_rpc_device -t $dev_threads, fit-target=${dev_fit}MiB) on $dev ($model) -> direct USB RNDIS ${rndis_ip}:50052..."
+      adb -s "$dev" shell "nohup sh -c 'cd $dev_remote_dir && $rpc_env exec ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d $dev_rpc_device -t $dev_threads -c' </dev/null >$dev_remote_dir/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
       rpc_list+=("${rndis_ip}:50052")
       fit_list+=("$dev_fit")
     else
       local port=$((BASE_RPC_PORT + idx))
       idx=$((idx + 1))
-      echo "[cluster] Starting RPC ($RPC_DEVICE -t $dev_threads, fit-target=${dev_fit}MiB) on $dev ($model) -> adb forward 127.0.0.1:$port..."
-      adb -s "$dev" shell "nohup sh -c 'cd $REMOTE_DIR && $rpc_env exec ./ggml-rpc-server -H 127.0.0.1 -p 50052 -d $RPC_DEVICE -t $dev_threads -c' </dev/null >$REMOTE_DIR/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
+      echo "[cluster] Starting RPC ($dev_rpc_device -t $dev_threads, fit-target=${dev_fit}MiB) on $dev ($model) -> adb forward 127.0.0.1:$port..."
+      adb -s "$dev" shell "nohup sh -c 'cd $dev_remote_dir && $rpc_env exec ./ggml-rpc-server -H 127.0.0.1 -p 50052 -d $dev_rpc_device -t $dev_threads -c' </dev/null >$dev_remote_dir/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
       adb -s "$dev" forward "tcp:$port" tcp:50052 >/dev/null
       rpc_list+=("127.0.0.1:$port")
       fit_list+=("$dev_fit")

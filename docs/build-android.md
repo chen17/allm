@@ -53,11 +53,31 @@ curl -L --fail -o android-ndk-r29-linux.zip \
 unzip -q android-ndk-r29-linux.zip
 ```
 
-### Apply Patches (Qualcomm Adreno 830 Vulkan MMVQ + Server-Side RPC KleidiAI/`I8MM` Repack + Persistent Threadpool & `TCP_QUICKACK`)
+### Apply Patches (Qualcomm Adreno 830 Vulkan MMVQ + Server-Side RPC KleidiAI/`I8MM` Repack + Persistent Threadpool/`TCP_QUICKACK` + Scatter-Gather IOV / MoE Work-Stealing / Hexagon-OpenCL RPC)
 ```bash
 git -C llama.cpp apply /path/to/allm/patches/vulkan-qualcomm-mmvq.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-kleidiai-repack.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-threadpool-quickack.patch
+git -C llama.cpp apply /path/to/allm/patches/rpc-iov-moe-npu.patch
+```
+
+### Build Host Zen 4 `libggml-rpc.so` (`sendmsg`/`recvmsg` Scatter-Gather IOV + Adaptive Host Dispatcher Spin)
+Replace the stock prebuilt `~/llama-rpc/host/libggml-rpc.so` with the patched AMD Zen 4 (`-march=znver4 -flto`) RPC plugin:
+```bash
+cmake -S llama.cpp -B build-host-zen4 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=ON \
+  -DGGML_BACKEND_DL=ON \
+  -DGGML_RPC=ON \
+  -DGGML_NATIVE=OFF \
+  -DGGML_OPENMP=OFF \
+  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+  -DCMAKE_BUILD_RPATH="\$ORIGIN" \
+  -DCMAKE_C_FLAGS="-O3 -DNDEBUG -march=znver4 -mtune=znver4 -flto" \
+  -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG -march=znver4 -mtune=znver4 -flto"
+
+cmake --build build-host-zen4 --target ggml-rpc -j "$(nproc)"
+scp build-host-zen4/bin/libggml-rpc.so <user>@<host>:~/llama-rpc/host/libggml-rpc.so
 ```
 
 ### Build KleidiAI + `I8MM` Repack + Oryon-1 ThinLTO + RPC Server (`ggml-rpc-server`, `libggml-cpu.so`, `libggml-rpc.so`, `libggml-vulkan.so`)
@@ -115,6 +135,28 @@ STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 # Copy to host
 scp -r phone-bundle-vk <user>@<host>:~/llama-rpc/
 ```
+
+### Optional: Qualcomm Hexagon NPU (`HTP0`) & Adreno OpenCL (`GPUOpenCL`) RPC Bundle (`phone-bundle-snapdragon`)
+Upstream `llama.cpp` releases provide prebuilt signed Hexagon cDSP v73/v75/v79/v81 skeletons (`libggml-hexagon.so`, `libggml-htp-v79.so`) and Adreno OpenCL kernels (`libggml-opencl.so`, `libadreno-opencl-kernels.so`) in `llama-b13743-bin-android-arm64-snapdragon.tar.gz`, which link `libggml-rpc.so` directly (`GGML_BACKEND_DL=OFF`). Build a drop-in patched `libggml-rpc.so` (which persists `tensor->extra` across RPC calls and buffers SOA `set_tensor` uploads) without needing the proprietary Hexagon SDK:
+```bash
+cmake -S llama.cpp -B build-android-snapdragon-rpc \
+  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a \
+  -DANDROID_PLATFORM=android-31 \
+  -DANDROID_STL=c++_static \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=ON \
+  -DGGML_BACKEND_DL=OFF \
+  -DGGML_RPC=ON \
+  -DGGML_OPENMP=OFF \
+  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+  -DCMAKE_C_FLAGS="-O3 -DNDEBUG -march=armv8.7-a+fp16+fp16fml+dotprod+i8mm -mtune=oryon-1 -flto=thin" \
+  -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG -march=armv8.7-a+fp16+fp16fml+dotprod+i8mm -mtune=oryon-1 -flto=thin"
+
+cmake --build build-android-snapdragon-rpc --target ggml-rpc -j "$(nproc)"
+"$STRIP" --strip-unneeded build-android-snapdragon-rpc/bin/libggml-rpc.so
+```
+Extract `ggml-rpc-server`, `libggml*.so`, and `libadreno-opencl-kernels.so` from `llama-b13743-bin-android-arm64-snapdragon.tar.gz` into `~/llama-rpc/phone-bundle-snapdragon/`, overwrite `libggml-rpc.so` with `build-android-snapdragon-rpc/bin/libggml-rpc.so`, and run `RPC_DEVICE=HTP0 ~/llama-rpc/cluster.sh restart` (for `<= 2.8 GiB` single-node NPU models) or `RPC_DEVICE=GPUOpenCL ~/llama-rpc/cluster.sh restart` (for `<= 6.5 GiB/phone` OpenCL models).
 
 ---
 

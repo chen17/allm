@@ -58,6 +58,16 @@ MODEL_ALIASES = {
     "seventeenus/qwen4b-tw-dpo-v2:q4_k_m": "qwen4b-tw-dpo-v2-q4_k_m",
     "qwen4b-tw-dpo-v2-q4_k_m": "qwen4b-tw-dpo-v2-q4_k_m",
     "qwen4b-tw-dpo-v2-q4_k_m:latest": "qwen4b-tw-dpo-v2-q4_k_m",
+    "auto": "auto",
+    "auto:latest": "auto",
+    "allm-auto": "auto",
+    "allm-auto:latest": "auto",
+    "allm:auto": "auto",
+    "fast": "fast",
+    "fast:latest": "fast",
+    "allm-fast": "fast",
+    "allm-fast:latest": "fast",
+    "allm:fast": "fast",
 }
 
 OLLAMA_CATALOG = [
@@ -71,6 +81,250 @@ OLLAMA_CATALOG = [
     ("qwen4b-tw-dpo-v2:q4_k_m", "qwen4b-tw-dpo-v2-q4_k_m", "4B", "Q4_K_M", "qwen35"),
     ("seventeenus/qwen4b-tw-dpo-v2:q4_k_m", "qwen4b-tw-dpo-v2-q4_k_m", "4B", "Q4_K_M", "qwen35"),
 ]
+
+# Dynamic Heterogeneous Multi-Pool Scheduler State
+SCHED_LOCK = threading.Lock()
+POOL_PROFILES = {
+    "qwen4-35b-tw-ud35-vl-64k": {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": True,  "tools": True,  "seed_tps": 8.2,  "max_ctx": 131072},
+    "gemma-4-26b-a4b-it":       {"tier": "flagship", "pool": "Pool 1 (2x SM8750)", "vision": True,  "tools": True,  "seed_tps": 13.0, "max_ctx": 131072},
+    "qwen4-35b-tw-dpo-v2":      {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": False, "tools": True,  "seed_tps": 7.8,  "max_ctx": 131072},
+    "qwen4b-tw-dpo-v2-q4_k_m":  {"tier": "fast",     "pool": "Pool 2 (MT6991Z)",   "vision": False, "tools": True,  "seed_tps": 13.0, "max_ctx": 32768},
+    "gemma-4-e2b-it":           {"tier": "fast",     "pool": "Pool 4 (SM8250)",    "vision": True,  "tools": False, "seed_tps": 9.1,  "max_ctx": 16384},
+    "qwen4b-tw-dpo-v2-q8_0":    {"tier": "fast",     "pool": "Pool 3 (SM8550)",    "vision": False, "tools": True,  "seed_tps": 8.0,  "max_ctx": 16384},
+}
+SCHED_STATE = {
+    mid: {
+        "inflight": 0,
+        "routed": 0,
+        "completed": 0,
+        "errors": 0,
+        "ewma_tps": prof["seed_tps"],
+        "last_tps": prof["seed_tps"],
+        "last_used_ts": 0.0,
+    }
+    for mid, prof in POOL_PROFILES.items()
+}
+SCHED_DECISIONS = deque(maxlen=60)
+BACKEND_STATUS_CACHE = {"ts": 0.0, "status": {}}
+
+
+def get_cached_model_status(max_age=1.5):
+    now = time.monotonic()
+    if now - BACKEND_STATUS_CACHE["ts"] < max_age and BACKEND_STATUS_CACHE["status"]:
+        return dict(BACKEND_STATUS_CACHE["status"])
+    try:
+        conn, resp = backend_request("GET", "/v1/models", timeout=3)
+        data = json.loads(resp.read().decode("utf-8")).get("data", [])
+        conn.close()
+        st = {m.get("id"): (m.get("status") or {}).get("value", "") for m in data if m.get("id")}
+        BACKEND_STATUS_CACHE["ts"] = now
+        BACKEND_STATUS_CACHE["status"] = st
+        return dict(st)
+    except Exception:
+        return dict(BACKEND_STATUS_CACHE["status"])
+
+
+def _inspect_request_features(payload):
+    """Extract (est_tokens, has_vision, has_tools, is_complex) from OpenAI/Ollama JSON payload."""
+    if not isinstance(payload, dict):
+        return 64, False, False, False
+    has_tools = bool(payload.get("tools") or payload.get("tool_choice") or payload.get("functions"))
+    has_vision = bool(payload.get("images"))
+    texts = []
+
+    def scan_content(c):
+        nonlocal has_vision
+        if isinstance(c, str):
+            texts.append(c)
+        elif isinstance(c, list):
+            for part in c:
+                if isinstance(part, dict):
+                    ptype = str(part.get("type", ""))
+                    if "image" in ptype or "video" in ptype or "audio" in ptype or "image_url" in part:
+                        has_vision = True
+                    if isinstance(part.get("text"), str):
+                        texts.append(part["text"])
+                    if isinstance(part.get("input_text"), str):
+                        texts.append(part["input_text"])
+                elif isinstance(part, str):
+                    texts.append(part)
+
+    for key in ("prompt", "instructions", "system"):
+        if isinstance(payload.get(key), str):
+            texts.append(payload[key])
+    for list_key in ("messages", "input"):
+        items = payload.get(list_key)
+        if isinstance(items, str):
+            texts.append(items)
+        elif isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict):
+                    if it.get("images"):
+                        has_vision = True
+                    if it.get("tool_calls") or it.get("role") == "tool":
+                        has_tools = True
+                    scan_content(it.get("content"))
+                elif isinstance(it, str):
+                    texts.append(it)
+
+    joined = "\n".join(texts)
+    char_len = len(joined)
+    est_tokens = max(16, int(char_len * 0.45))
+    code_markers = ("```", "def ", "class ", "function ", "SELECT ", "diff --git", "#include", "import ", "架構", "證明", "推導")
+    marker_hits = sum(1 for m in code_markers if m in joined)
+    is_complex = has_tools or est_tokens > 2200 or marker_hits >= 2 or bool(payload.get("response_format"))
+    return est_tokens, has_vision, has_tools, is_complex
+
+
+def schedule_heterogeneous_model(requested_model, payload=None):
+    """Resolve virtual 'auto' / 'fast' model aliases across resident heterogeneous device pools."""
+    resolved = resolve_model(requested_model)
+    if resolved not in ("auto", "fast"):
+        return resolved, None
+
+    est_tokens, has_vision, has_tools, is_complex = _inspect_request_features(payload)
+    max_new = 256
+    if isinstance(payload, dict):
+        max_new = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or
+                      (payload.get("options") or {}).get("num_predict") or 256)
+        if max_new <= 0:
+            max_new = 256
+
+    status_map = get_cached_model_status()
+    loaded_models = [m for m, st in status_map.items() if st == "loaded"]
+
+    with SCHED_LOCK:
+        def est_finish_seconds(mid):
+            st = SCHED_STATE.get(mid, {})
+            prof = POOL_PROFILES.get(mid, {})
+            tps = max(1.0, float(st.get("ewma_tps") or prof.get("seed_tps") or 8.0))
+            inflight = int(st.get("inflight", 0))
+            load_penalty = 0.0 if mid in loaded_models else 25.0
+            work_toks = max_new + min(est_tokens, 4096) * 0.15
+            return (inflight + 1) * (work_toks / tps) + load_penalty
+
+        flagships = [m for m in ("qwen4-35b-tw-ud35-vl-64k", "gemma-4-26b-a4b-it", "qwen4-35b-tw-dpo-v2") if m in status_map or m in POOL_PROFILES]
+        loaded_flagships = [m for m in flagships if m in loaded_models] or ["qwen4-35b-tw-ud35-vl-64k"]
+
+        fast_candidates = ["qwen4b-tw-dpo-v2-q4_k_m", "gemma-4-e2b-it", "qwen4b-tw-dpo-v2-q8_0"]
+        if has_vision:
+            fast_candidates = [m for m in fast_candidates if POOL_PROFILES[m]["vision"]]
+        if has_tools:
+            fast_candidates = [m for m in fast_candidates if POOL_PROFILES[m]["tools"]]
+        fast_candidates = [m for m in fast_candidates if est_tokens + max_new <= POOL_PROFILES[m]["max_ctx"]]
+        loaded_fast = [m for m in fast_candidates if m in loaded_models]
+
+        reason = ""
+        if resolved == "fast":
+            pool = loaded_fast or fast_candidates or loaded_flagships
+            chosen = min(pool, key=est_finish_seconds)
+            reason = f"fast_least_loaded(in={SCHED_STATE.get(chosen,{}).get('inflight',0)},tps={SCHED_STATE.get(chosen,{}).get('ewma_tps',0):.1f})"
+        else:
+            primary_flagship = min(loaded_flagships, key=est_finish_seconds)
+            flagship_busy = SCHED_STATE.get(primary_flagship, {}).get("inflight", 0) > 0
+            if has_vision:
+                vision_flagships = [m for m in loaded_flagships if POOL_PROFILES.get(m, {}).get("vision")]
+                vf = vision_flagships[0] if vision_flagships else "qwen4-35b-tw-ud35-vl-64k"
+                if SCHED_STATE.get(vf, {}).get("inflight", 0) == 0 or not loaded_fast:
+                    chosen = vf
+                    reason = "auto_vision_flagship"
+                else:
+                    chosen = min(loaded_fast, key=est_finish_seconds)
+                    reason = "auto_vision_offload_pool4"
+            elif is_complex:
+                chosen = primary_flagship
+                reason = f"auto_complex(tok~{est_tokens},tools={has_tools})"
+            else:
+                candidates = list(loaded_fast)
+                if not flagship_busy or not candidates:
+                    candidates = candidates + [primary_flagship]
+                chosen = min(candidates, key=lambda m: est_finish_seconds(m) * (1.15 if POOL_PROFILES.get(m, {}).get("tier") == "flagship" else 1.0))
+                reason = f"auto_eta_optimal(tok~{est_tokens},busy_p1={flagship_busy})"
+
+        SCHED_STATE.setdefault(chosen, {"inflight": 0, "routed": 0, "completed": 0, "errors": 0, "ewma_tps": 8.0, "last_tps": 8.0, "last_used_ts": 0.0})
+        SCHED_STATE[chosen]["routed"] += 1
+        SCHED_STATE[chosen]["inflight"] += 1
+        SCHED_STATE[chosen]["last_used_ts"] = time.time()
+        dec = {
+            "ts": round(time.time(), 3),
+            "requested": requested_model,
+            "routed_to": chosen,
+            "pool": POOL_PROFILES.get(chosen, {}).get("pool", "dynamic"),
+            "reason": reason,
+            "est_tokens": est_tokens,
+        }
+        SCHED_DECISIONS.appendleft(dec)
+        return chosen, dec
+
+
+def get_scheduler_snapshot():
+    status_map = get_cached_model_status()
+    with SCHED_LOCK:
+        pools = {}
+        agg_tps = 0.0
+        for mid, st in SCHED_STATE.items():
+            m_status = status_map.get(mid, "unloaded")
+            prof = POOL_PROFILES.get(mid, {})
+            if m_status == "loaded":
+                agg_tps += float(st.get("ewma_tps", 0.0))
+            pools[mid] = {
+                **st,
+                "status": m_status,
+                "pool": prof.get("pool", "dynamic"),
+                "tier": prof.get("tier", "custom"),
+                "vision": prof.get("vision", False),
+            }
+        return {
+            "policy": "heterogeneous_eta_least_loaded",
+            "virtual_models": ["auto", "fast"],
+            "resident_aggregate_decode_tps": round(agg_tps, 2),
+            "pools": pools,
+            "recent_decisions": list(SCHED_DECISIONS),
+        }
+
+
+class _SchedLease:
+    def __init__(self, model_id, pre_acquired=False):
+        self.model_id = model_id
+        self.pre_acquired = pre_acquired
+        self.t0 = time.monotonic()
+        self.tokens = 0
+        self.measured_tps = None
+        self.ok = True
+
+    def __enter__(self):
+        if self.model_id and not self.pre_acquired:
+            with SCHED_LOCK:
+                st = SCHED_STATE.setdefault(self.model_id, {"inflight": 0, "routed": 0, "completed": 0, "errors": 0, "ewma_tps": 8.0, "last_tps": 8.0, "last_used_ts": 0.0})
+                st["inflight"] += 1
+                st["last_used_ts"] = time.time()
+        return self
+
+    def record_metrics(self, completion_tokens=0, predicted_per_second=None):
+        if completion_tokens:
+            self.tokens = int(completion_tokens)
+        if predicted_per_second and float(predicted_per_second) > 0.5:
+            self.measured_tps = float(predicted_per_second)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if not self.model_id:
+            return
+        elapsed = max(0.001, time.monotonic() - self.t0)
+        tps = self.measured_tps
+        if tps is None and self.tokens >= 8 and elapsed > 0.2:
+            tps = self.tokens / elapsed
+        with SCHED_LOCK:
+            st = SCHED_STATE.get(self.model_id)
+            if not st:
+                return
+            st["inflight"] = max(0, st["inflight"] - 1)
+            if exc_type is not None or not self.ok:
+                st["errors"] += 1
+            else:
+                st["completed"] += 1
+                if tps and 0.5 < tps < 200.0:
+                    st["last_tps"] = round(tps, 2)
+                    st["ewma_tps"] = round(0.7 * st["ewma_tps"] + 0.3 * tps, 2)
 
 
 def utc_now_iso():
@@ -349,6 +603,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
     def _stats_json(self):
         with STATS_LOCK:
             snap = dict(STATS, recent=list(STATS["recent"]), by_path=dict(STATS["by_path"]))
+        snap["scheduler"] = get_scheduler_snapshot()
         return self._send_json(200, snap)
 
     def do_OPTIONS(self):
@@ -364,6 +619,8 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/_proxy/stats":
             return self._stats_json()
+        if path in ("/_proxy/scheduler", "/api/scheduler"):
+            return self._send_json(200, get_scheduler_snapshot())
         if path == "/dashboard":
             self.send_response(302)
             self.send_header("Location", "/dashboard/")
@@ -444,6 +701,16 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                     "digest": f"llama-rpc-{bid}",
                     "details": {"format": "gguf", "family": "llama", "families": ["llama"], "parameter_size": "unknown", "quantization_level": "unknown"},
                 })
+        for vname, desc in (("auto:latest", "Dynamic Heterogeneous Complexity+ETA Router"),
+                            ("fast:latest", "Least-Loaded Fast Multi-Pool Balancer")):
+            models.append({
+                "name": vname,
+                "model": vname,
+                "modified_at": now,
+                "size": 0,
+                "digest": f"allm-scheduler-{vname.split(':')[0]}",
+                "details": {"format": "virtual", "family": "allm-scheduler", "families": ["allm-scheduler"], "parameter_size": desc, "quantization_level": "dynamic"},
+            })
         self._send_json(200, {"models": models})
 
     def _handle_api_ps(self):
@@ -494,8 +761,9 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
     def _handle_api_chat(self):
         body = self._read_body()
         req = json.loads(body.decode("utf-8")) if body else {}
-        orig_model = req.get("model", "qwen4-35b-tw-dpo-v2:latest")
-        backend_model = resolve_model(orig_model)
+        orig_model = req.get("model", "qwen4-35b-tw-ud35-vl-64k:latest")
+        backend_model, sched_dec = schedule_heterogeneous_model(orig_model, req)
+        self._req_model = backend_model
         stream = req.get("stream", True)
         messages = req.get("messages", [])
 
@@ -514,13 +782,14 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             oai_req["response_format"] = {"type": "json_schema", "json_schema": {"name": "schema", "schema": req["format"]}}
         map_ollama_options(req.get("options"), oai_req)
 
-        self._stream_or_json_chat(orig_model, oai_req, is_generate=False)
+        self._stream_or_json_chat(orig_model, oai_req, is_generate=False, pre_acquired=(sched_dec is not None))
 
     def _handle_api_generate(self):
         body = self._read_body()
         req = json.loads(body.decode("utf-8")) if body else {}
-        orig_model = req.get("model", "qwen4-35b-tw-dpo-v2:latest")
-        backend_model = resolve_model(orig_model)
+        orig_model = req.get("model", "qwen4-35b-tw-ud35-vl-64k:latest")
+        backend_model, sched_dec = schedule_heterogeneous_model(orig_model, req)
+        self._req_model = backend_model
         stream = req.get("stream", True)
         messages = []
         if req.get("system"):
@@ -536,137 +805,163 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
             oai_req["response_format"] = {"type": "json_object"}
         map_ollama_options(req.get("options"), oai_req)
 
-        self._stream_or_json_chat(orig_model, oai_req, is_generate=True)
+        self._stream_or_json_chat(orig_model, oai_req, is_generate=True, pre_acquired=(sched_dec is not None))
 
-    def _stream_or_json_chat(self, orig_model, oai_req, is_generate=False):
+    def _stream_or_json_chat(self, orig_model, oai_req, is_generate=False, pre_acquired=False):
         t0 = time.monotonic()
         stream = oai_req["stream"]
-        ensure_rpc_pool_ready(oai_req.get("model"))
+        target_model = oai_req.get("model")
         try:
-            conn, resp = backend_request(
-                "POST",
-                "/v1/chat/completions",
-                body=json.dumps(oai_req).encode("utf-8"),
-                timeout=600,
-            )
-        except Exception as e:
-            return self._send_json(502, {"error": f"Backend error: {e}"})
+            ensure_rpc_pool_ready(target_model)
+        except Exception:
+            if pre_acquired and target_model:
+                with SCHED_LOCK:
+                    st = SCHED_STATE.get(target_model)
+                    if st:
+                        st["inflight"] = max(0, st["inflight"] - 1)
+            raise
+        with _SchedLease(target_model, pre_acquired=pre_acquired) as lease:
+            try:
+                conn, resp = backend_request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps(oai_req).encode("utf-8"),
+                    timeout=600,
+                )
+            except Exception as e:
+                lease.ok = False
+                return self._send_json(502, {"error": f"Backend error: {e}"})
 
-        if resp.status != 200:
-            err_body = resp.read().decode("utf-8", "replace")
-            conn.close()
-            return self._send_json(resp.status, {"error": err_body})
+            if resp.status != 200:
+                lease.ok = False
+                err_body = resp.read().decode("utf-8", "replace")
+                conn.close()
+                return self._send_json(resp.status, {"error": err_body})
 
-        if not stream:
-            raw = resp.read().decode("utf-8", "replace")
-            conn.close()
-            d = json.loads(raw)
-            choice = (d.get("choices") or [{}])[0]
-            msg = choice.get("message") or {}
-            content = msg.get("content") or ""
-            thinking = msg.get("reasoning_content") or ""
-            usage = d.get("usage") or {}
-            timings = d.get("timings") or {}
-            total_ns = int((time.monotonic() - t0) * 1e9)
-            out = {
-                "model": orig_model,
-                "created_at": utc_now_iso(),
-                "done": True,
-                "done_reason": choice.get("finish_reason") or "stop",
-                "total_duration": total_ns,
-                "prompt_eval_count": usage.get("prompt_tokens", 0),
-                "prompt_eval_duration": int((timings.get("prompt_ms") or 0) * 1e6),
-                "eval_count": usage.get("completion_tokens", 0),
-                "eval_duration": int((timings.get("predicted_ms") or 0) * 1e6),
-            }
-            if is_generate:
-                out["response"] = content
-                if thinking:
-                    out["thinking"] = thinking
-            else:
-                out_msg = {"role": "assistant", "content": content}
-                if thinking:
-                    out_msg["thinking"] = thinking
-                if msg.get("tool_calls"):
-                    out_msg["tool_calls"] = msg["tool_calls"]
-                out["message"] = out_msg
-            return self._send_json(200, out)
+            if not stream:
+                raw = resp.read().decode("utf-8", "replace")
+                conn.close()
+                d = json.loads(raw)
+                choice = (d.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                content = msg.get("content") or ""
+                thinking = msg.get("reasoning_content") or ""
+                usage = d.get("usage") or {}
+                timings = d.get("timings") or {}
+                lease.record_metrics(
+                    completion_tokens=usage.get("completion_tokens", 0),
+                    predicted_per_second=timings.get("predicted_per_second"),
+                )
+                total_ns = int((time.monotonic() - t0) * 1e9)
+                out = {
+                    "model": orig_model,
+                    "routed_model": target_model,
+                    "created_at": utc_now_iso(),
+                    "done": True,
+                    "done_reason": choice.get("finish_reason") or "stop",
+                    "total_duration": total_ns,
+                    "prompt_eval_count": usage.get("prompt_tokens", 0),
+                    "prompt_eval_duration": int((timings.get("prompt_ms") or 0) * 1e6),
+                    "eval_count": usage.get("completion_tokens", 0),
+                    "eval_duration": int((timings.get("predicted_ms") or 0) * 1e6),
+                }
+                if is_generate:
+                    out["response"] = content
+                    if thinking:
+                        out["thinking"] = thinking
+                else:
+                    out_msg = {"role": "assistant", "content": content}
+                    if thinking:
+                        out_msg["thinking"] = thinking
+                    if msg.get("tool_calls"):
+                        out_msg["tool_calls"] = msg["tool_calls"]
+                    out["message"] = out_msg
+                return self._send_json(200, out)
 
-        # Streaming NDJSON (Ollama format)
-        self.send_response(200)
-        self._send_cors_headers()
-        self.send_header("Content-Type", "application/x-ndjson")
-        self.send_header("Transfer-Encoding", "chunked")
-        self.end_headers()
+            # Streaming NDJSON (Ollama format)
+            self.send_response(200)
+            self._send_cors_headers()
+            if target_model:
+                self.send_header("X-ALLM-Routed-Model", str(target_model))
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
 
-        def write_ndjson(obj):
-            line = (json.dumps(obj) + "\n").encode("utf-8")
-            self.wfile.write(f"{len(line):x}\r\n".encode("ascii") + line + b"\r\n")
-            self.wfile.flush()
+            def write_ndjson(obj):
+                line = (json.dumps(obj) + "\n").encode("utf-8")
+                self.wfile.write(f"{len(line):x}\r\n".encode("ascii") + line + b"\r\n")
+                self.wfile.flush()
 
-        prompt_tokens = 0
-        completion_tokens = 0
-        finish_reason = "stop"
-        try:
-            while True:
-                raw_line = resp.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", "replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
-                    break
-                try:
-                    ev = json.loads(payload)
-                except json.JSONDecodeError:
-                    continue
-                if ev.get("usage"):
-                    prompt_tokens = ev["usage"].get("prompt_tokens", prompt_tokens)
-                    completion_tokens = ev["usage"].get("completion_tokens", completion_tokens)
-                choices = ev.get("choices") or []
-                if not choices:
-                    continue
-                ch = choices[0]
-                if ch.get("finish_reason"):
-                    finish_reason = ch["finish_reason"]
-                delta = ch.get("delta") or {}
-                content = delta.get("content") or ""
-                thinking = delta.get("reasoning_content") or ""
-                if content or thinking:
-                    if is_generate:
-                        chunk = {"model": orig_model, "created_at": utc_now_iso(), "response": content, "done": False}
-                        if thinking:
-                            chunk["thinking"] = thinking
-                    else:
-                        msg_obj = {"role": "assistant", "content": content}
-                        if thinking:
-                            msg_obj["thinking"] = thinking
-                        chunk = {"model": orig_model, "created_at": utc_now_iso(), "message": msg_obj, "done": False}
-                    write_ndjson(chunk)
+            prompt_tokens = 0
+            completion_tokens = 0
+            finish_reason = "stop"
+            try:
+                while True:
+                    raw_line = resp.readline()
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        ev = json.loads(payload)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("usage"):
+                        prompt_tokens = ev["usage"].get("prompt_tokens", prompt_tokens)
+                        completion_tokens = ev["usage"].get("completion_tokens", completion_tokens)
+                    if ev.get("timings"):
+                        lease.record_metrics(
+                            completion_tokens=completion_tokens,
+                            predicted_per_second=ev["timings"].get("predicted_per_second"),
+                        )
+                    choices = ev.get("choices") or []
+                    if not choices:
+                        continue
+                    ch = choices[0]
+                    if ch.get("finish_reason"):
+                        finish_reason = ch["finish_reason"]
+                    delta = ch.get("delta") or {}
+                    content = delta.get("content") or ""
+                    thinking = delta.get("reasoning_content") or ""
+                    if content or thinking:
+                        if is_generate:
+                            chunk = {"model": orig_model, "created_at": utc_now_iso(), "response": content, "done": False}
+                            if thinking:
+                                chunk["thinking"] = thinking
+                        else:
+                            msg_obj = {"role": "assistant", "content": content}
+                            if thinking:
+                                msg_obj["thinking"] = thinking
+                            chunk = {"model": orig_model, "created_at": utc_now_iso(), "message": msg_obj, "done": False}
+                        write_ndjson(chunk)
 
-            total_ns = int((time.monotonic() - t0) * 1e9)
-            final = {
-                "model": orig_model,
-                "created_at": utc_now_iso(),
-                "done": True,
-                "done_reason": finish_reason,
-                "total_duration": total_ns,
-                "prompt_eval_count": prompt_tokens,
-                "eval_count": completion_tokens,
-            }
-            if is_generate:
-                final["response"] = ""
-            else:
-                final["message"] = {"role": "assistant", "content": ""}
-            write_ndjson(final)
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
-        except BrokenPipeError:
-            pass
-        finally:
-            conn.close()
+                lease.record_metrics(completion_tokens=completion_tokens)
+                total_ns = int((time.monotonic() - t0) * 1e9)
+                final = {
+                    "model": orig_model,
+                    "routed_model": target_model,
+                    "created_at": utc_now_iso(),
+                    "done": True,
+                    "done_reason": finish_reason,
+                    "total_duration": total_ns,
+                    "prompt_eval_count": prompt_tokens,
+                    "eval_count": completion_tokens,
+                }
+                if is_generate:
+                    final["response"] = ""
+                else:
+                    final["message"] = {"role": "assistant", "content": ""}
+                write_ndjson(final)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                conn.close()
 
     def _handle_api_embed(self):
         body = self._read_body()
@@ -687,19 +982,33 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
     def _proxy_passthrough(self, port=None, path=None):
         target_path = path or self.path
         body = self._read_body() if self.command in ("POST", "PUT", "PATCH") else None
-        # Rewrite Ollama-style model aliases on OpenAI endpoints & free overlapping RPC pools on model switch
+        routed_model = None
+        sched_pre_acquired = False
+        is_infer_post = port is None and urlsplit(target_path).path in INFER_PATHS
+        # Rewrite Ollama-style & virtual ('auto'/'fast') model aliases on OpenAI endpoints & free overlapping RPC pools
         if body and (self.path.startswith("/v1/") or self.path.startswith("/models/load")) and "json" in (self.headers.get("Content-Type") or ""):
             try:
                 j = json.loads(body.decode("utf-8"))
                 if isinstance(j, dict):
                     if "model" in j:
-                        j["model"] = resolve_model(j["model"])
+                        if is_infer_post:
+                            routed_model, sched_dec = schedule_heterogeneous_model(j["model"], j)
+                            sched_pre_acquired = sched_dec is not None
+                        else:
+                            routed_model = resolve_model(j["model"])
+                        j["model"] = routed_model
+                        self._req_model = routed_model
                         if port is None:
                             ensure_rpc_pool_ready(j["model"])
                     normalize_system_messages(target_path, j)
                     body = json.dumps(j).encode("utf-8")
             except Exception:
-                pass
+                if sched_pre_acquired and routed_model:
+                    with SCHED_LOCK:
+                        st = SCHED_STATE.get(routed_model)
+                        if st:
+                            st["inflight"] = max(0, st["inflight"] - 1)
+                    sched_pre_acquired = False
 
         fwd_headers = {}
         for k, v in self.headers.items():
@@ -710,62 +1019,95 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         if body is not None:
             fwd_headers["Content-Length"] = str(len(body))
 
-        try:
-            conn, resp = backend_request(self.command, target_path, body=body, headers=fwd_headers, timeout=900, port=port)
-        except Exception as e:
-            return self._send_json(502, {"error": f"Backend unreachable: {e}"})
+        with _SchedLease(routed_model if is_infer_post else None, pre_acquired=sched_pre_acquired) as lease:
+            try:
+                conn, resp = backend_request(self.command, target_path, body=body, headers=fwd_headers, timeout=900, port=port)
+            except Exception as e:
+                lease.ok = False
+                return self._send_json(502, {"error": f"Backend unreachable: {e}"})
+            if resp.status >= 400:
+                lease.ok = False
 
-        self.send_response(resp.status, resp.reason)
-        is_chunked = False
-        has_cors = False
-        is_sse = "text/event-stream" in (resp.getheader("Content-Type") or "").lower()
-        for k, v in resp.getheaders():
-            lk = k.lower()
-            if lk in ("connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "upgrade"):
-                continue
-            if lk == "transfer-encoding" and "chunked" in v.lower():
-                is_chunked = True
-            if lk == "access-control-allow-origin":
-                has_cors = True
-            self.send_header(k, v)
-        if not has_cors:
-            self._send_cors_headers()
-        self.end_headers()
-
-        def _write_chunk(data: bytes):
-            if is_chunked:
-                self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
-            else:
-                self.wfile.write(data)
-            self.wfile.flush()
-
-        if is_sse and conn.sock is not None:
-            conn.sock.settimeout(15.0)
-
-        try:
-            idle_waits = 0
-            while True:
-                try:
-                    chunk = resp.read1(8192)
-                    idle_waits = 0
-                except TimeoutError:
-                    if not is_sse:
-                        raise
-                    idle_waits += 1
-                    if idle_waits > 60:  # 15 min max
-                        break
-                    _write_chunk(b": keepalive\n\n")
+            self.send_response(resp.status, resp.reason)
+            is_chunked = False
+            has_cors = False
+            is_sse = "text/event-stream" in (resp.getheader("Content-Type") or "").lower()
+            for k, v in resp.getheaders():
+                lk = k.lower()
+                if lk in ("connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "upgrade"):
                     continue
-                if not chunk:
-                    break
-                _write_chunk(chunk)
-            if is_chunked:
-                self.wfile.write(b"0\r\n\r\n")
+                if lk == "transfer-encoding" and "chunked" in v.lower():
+                    is_chunked = True
+                if lk == "access-control-allow-origin":
+                    has_cors = True
+                self.send_header(k, v)
+            if routed_model:
+                self.send_header("X-ALLM-Routed-Model", str(routed_model))
+            if not has_cors:
+                self._send_cors_headers()
+            self.end_headers()
+
+            def _write_chunk(data: bytes):
+                if is_chunked:
+                    self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                else:
+                    self.wfile.write(data)
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            conn.close()
+
+            if is_sse and conn.sock is not None:
+                conn.sock.settimeout(15.0)
+
+            non_sse_buf = bytearray() if (is_infer_post and not is_sse and resp.status == 200) else None
+            try:
+                idle_waits = 0
+                while True:
+                    try:
+                        chunk = resp.read1(8192)
+                        idle_waits = 0
+                    except TimeoutError:
+                        if not is_sse:
+                            raise
+                        idle_waits += 1
+                        if idle_waits > 60:  # 15 min max
+                            break
+                        _write_chunk(b": keepalive\n\n")
+                        continue
+                    if not chunk:
+                        break
+                    if non_sse_buf is not None and len(non_sse_buf) < 262144:
+                        non_sse_buf.extend(chunk)
+                    elif is_sse and b"predicted_per_second" in chunk:
+                        try:
+                            for ln in chunk.decode("utf-8", "ignore").splitlines():
+                                if ln.startswith("data:") and "predicted_per_second" in ln:
+                                    ev = json.loads(ln[5:].strip())
+                                    tm = ev.get("timings") or {}
+                                    us = ev.get("usage") or {}
+                                    lease.record_metrics(
+                                        completion_tokens=us.get("completion_tokens", 0),
+                                        predicted_per_second=tm.get("predicted_per_second"),
+                                    )
+                        except Exception:
+                            pass
+                    _write_chunk(chunk)
+                if non_sse_buf:
+                    try:
+                        jd = json.loads(non_sse_buf.decode("utf-8", "ignore"))
+                        tm = jd.get("timings") or {}
+                        us = jd.get("usage") or {}
+                        lease.record_metrics(
+                            completion_tokens=us.get("completion_tokens", 0),
+                            predicted_per_second=tm.get("predicted_per_second"),
+                        )
+                    except Exception:
+                        pass
+                if is_chunked:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

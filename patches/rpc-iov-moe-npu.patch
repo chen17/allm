@@ -1,0 +1,1041 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index a645f2b..cc4b49d 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1881,7 +1881,7 @@ static void ggml_compute_forward_mul_mat_id(
+ 
+         int chunk_size = 16;
+         if (nr0 == 1 || nr1 == 1) {
+-            chunk_size = 64;
++            chunk_size = (nr1 == 1 && nr0 <= 1024 && nr0 >= (int64_t) nth * 32) ? 32 : 64;
+         }
+ 
+         // disable for NUMA
+@@ -1890,7 +1890,7 @@ static void ggml_compute_forward_mul_mat_id(
+         int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
+         int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
+ 
+-        if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
++        if (nchunk0 * nchunk1 < nth * 2 || disable_chunking) {
+             nchunk0 = nr0 > nr1 ? nth : 1;
+             nchunk1 = nr0 > nr1 ? 1 : nth;
+         }
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 6624398..a002f2d 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -15,6 +15,7 @@
+ #include <cstring>
+ #include <cassert>
+ #include <cstdio>  // for GGML_ASSERT
++#include <algorithm>
+ 
+ #include "repack.h"
+ 
+@@ -4553,7 +4554,7 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
+ 
+ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
+ 
+-    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
++    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
+         // not realy a GGML_TYPE_Q8_0 but same size.
+         switch (op->op) {
+             case GGML_OP_MUL_MAT:
+@@ -4563,15 +4564,22 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+                 }
+             case GGML_OP_MUL_MAT_ID:
+                 {
+-                    size = ggml_row_size(PARAM_TYPE, ggml_nelements(op->src[1]));
+-                    size = GGML_PAD(size, sizeof(int64_t)); // + padding for next block.
+-
++                    const int64_t ne10 = op->src[1]->ne[0];
+                     const int64_t ne02 = op->src[0]->ne[2]; // n_as, n_expert
+                     const int64_t ne12 = op->src[1]->ne[2]; // n_tokens
+ 
++                    size = ggml_row_size(PARAM_TYPE, ggml_nelements(op->src[1]));
++                    size = GGML_PAD(size, 64);
++
+                     const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
++                    size += GGML_PAD(sizeof_mmid_row_mapping * (size_t) ne02 * (size_t) (ne12 + 1), 64);
++                    size += GGML_PAD((size_t) (ne02 + 1) * sizeof(int32_t), 64);
+ 
+-                    size += sizeof_mmid_row_mapping*ne02*(ne12 + 1);
++                    if (ne12 >= 4) {
++                        const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
++                        const size_t thr_stride = GGML_PAD(4 * (size_t) ne10 * sizeof(float) + 4 * nbw1, 64);
++                        size += (size_t) std::max(1, n_threads) * thr_stride;
++                    }
+ 
+                     return true;
+                 }
+@@ -4821,34 +4829,55 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+             int32_t i2;
+         };
+ 
+-        GGML_ASSERT(params->wsize >=
+-                (GGML_PAD(nbw3, sizeof(int64_t)) +
+-                 n_as*(ne12 + 1)*sizeof(mmid_row_mapping))
+-                );
++        const size_t off_src1_end = GGML_PAD(nbw3, 64);
++        const size_t off_active   = off_src1_end + GGML_PAD((size_t) n_as * (size_t) (ne12 + 1) * sizeof(mmid_row_mapping), 64);
++        const size_t off_scratch  = off_active   + GGML_PAD((size_t) (n_as + 1) * sizeof(int32_t), 64);
+ 
+-        auto * wdata          = (char *)params->wdata;
+-        auto * wdata_src1_end = (char *)wdata + GGML_PAD(nbw3, sizeof(int64_t));
++        GGML_ASSERT(params->wsize >= off_scratch);
+ 
+-        // total of [n_as][ne12 + 1] elements of type mmid_row_mapping (2*int32_t = int64_t)
+-        auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
++        auto * wdata             = (char *) params->wdata;
++        auto * matrix_row_counts = (int64_t *) (wdata + off_src1_end);                                  // [n_as]
+         struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
+-
+-        // src1: float32 => param type
+-        for (int64_t i12 = 0; i12 < ne12; ++i12) {
+-            for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
+-                from_float((float *)((char *) src1->data + i12 * nb12 + i11 * nb11),
+-                           (void *)               (wdata + i12 * nbw2 + i11 * nbw1),
++        int32_t * p_n_active     = (int32_t *) (wdata + off_active);
++        int32_t * active_experts = p_n_active + 1;
++        char    * gemm_scratch   = wdata + off_scratch;
++
++        // src1: float32 => param type (parallelize across ne10 blocks during single-token decode / small batches!)
++        const int64_t total_src1_rows = ne11 * ne12;
++        if (total_src1_rows >= (int64_t) nth * 2) {
++            for (int64_t r = ith; r < total_src1_rows; r += nth) {
++                const int64_t i12 = r / ne11;
++                const int64_t i11 = r % ne11;
++                from_float((const float *) ((const char *) src1->data + i12 * nb12 + i11 * nb11),
++                           (void *)                       (wdata      + i12 * nbw2 + i11 * nbw1),
+                            ne10);
+             }
++        } else {
++            const int64_t bs       = ggml_blck_size(PARAM_TYPE);
++            const size_t  type_sz  = ggml_type_size(PARAM_TYPE);
++            const int64_t n_blocks = ne10 / bs;
++            const int64_t b_start  = ((int64_t) ith * n_blocks) / nth;
++            const int64_t b_end    = ((int64_t) (ith + 1) * n_blocks) / nth;
++            if (b_start < b_end) {
++                const int64_t elem_off = b_start * bs;
++                const int64_t elem_cnt = (b_end - b_start) * bs;
++                const size_t  byte_off = (size_t) b_start * type_sz;
++                for (int64_t i12 = 0; i12 < ne12; ++i12) {
++                    for (int64_t i11 = 0; i11 < ne11; ++i11) {
++                        from_float((const float *) ((const char *) src1->data + i12 * nb12 + i11 * nb11) + elem_off,
++                                   (void *)                       (wdata      + i12 * nbw2 + i11 * nbw1 + byte_off),
++                                   elem_cnt);
++                    }
++                }
++            }
+         }
+ 
+ #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
+ 
+         if (ith == 0) {
+-            // initialize matrix_row_counts
+             memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
++            int32_t n_active = 0;
+ 
+-            // group rows by src0 matrix
+             for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+                 for (int32_t id = 0; id < n_ids; ++id) {
+                     const int32_t i02 =
+@@ -4861,58 +4890,109 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+                         continue;
+                     }
+ 
++                    if (matrix_row_counts[i02] == 0) {
++                        active_experts[n_active++] = i02;
++                    }
+                     MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = { id, iid1 };
+                     matrix_row_counts[i02] += 1;
+                 }
+             }
++
++            std::sort(active_experts, active_experts + n_active);
++            *p_n_active = n_active;
++            ggml_threadpool_chunk_set(params->threadpool, nth);
+         }
+ 
+         ggml_barrier(params->threadpool);
+ 
+-        // compute each matrix multiplication in sequence
+-        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+-            const int64_t cne1 = matrix_row_counts[cur_a];
+-
+-            if (cne1 == 0) {
+-                continue;
+-            }
+-
+-            const auto * src0_cur = (const char *) src0->data + cur_a*nb02;
+-
+-            //const int64_t nr0 = ne01; // src0 rows
+-            const int64_t nr1 = cne1; // src1 rows
++        const int32_t n_active = *p_n_active;
++        if (n_active <= 0) {
++            return;
++        }
+ 
+-            int64_t src0_cur_start = (ith * ne01) / nth;
+-            int64_t src0_cur_end   = ((ith + 1) * ne01) / nth;
++        // Dynamic heterogeneous work-stealing over 64B-cacheline-aligned row tiles flattened across active experts.
++        // Prime cores (4.47 GHz Oryon / 3.73 GHz X925) dynamically steal more tiles without false sharing or per-expert barrier stalls.
++        constexpr int64_t min_aligned_rows = (NB_COLS >= 16) ? NB_COLS : 16; // >= 16 floats (64B), multiple of NB_COLS
++        int64_t tile_rows = (ne12 >= 4 || ne01 > 1024) ? 64 : 32;
++        if (tile_rows < min_aligned_rows) {
++            tile_rows = min_aligned_rows;
++        }
++        const int64_t n_tiles_per_expert = (ne01 + tile_rows - 1) / tile_rows;
++        const int64_t total_chunks       = (int64_t) n_active * n_tiles_per_expert;
+ 
+-            // Align boundaries to NB_COLS - round up to ensure all data is included
+-            src0_cur_start = (src0_cur_start % NB_COLS) ? src0_cur_start + NB_COLS - (src0_cur_start % NB_COLS) : src0_cur_start;
+-            src0_cur_end   = (src0_cur_end   % NB_COLS) ? src0_cur_end   + NB_COLS - (src0_cur_end   % NB_COLS) : src0_cur_end;
+-            if (src0_cur_end > ne01) {
+-                src0_cur_end = ne01;
++        float * thr_f32_pack = nullptr;
++        char  * thr_q8_pack  = nullptr;
++        if (ne12 >= 4) {
++            const size_t thr_stride = GGML_PAD(4 * (size_t) ne10 * sizeof(float) + 4 * nbw1, 64);
++            if (params->wsize >= off_scratch + (size_t) nth * thr_stride) {
++                char * thr_base = gemm_scratch + (size_t) ith * thr_stride;
++                thr_f32_pack = reinterpret_cast<float *>(thr_base);
++                thr_q8_pack  = thr_base + 4 * (size_t) ne10 * sizeof(float);
+             }
++        }
+ 
+-            if (src0_cur_start >= src0_cur_end) {
+-                return;
+-            }
++        int64_t chunk = ith;
++        while (chunk < total_chunks) {
++            const int64_t exp_idx = chunk / n_tiles_per_expert;
++            const int64_t tile_id = chunk % n_tiles_per_expert;
++            const int32_t cur_a   = active_experts[exp_idx];
++            const int64_t nr1     = matrix_row_counts[cur_a];
+ 
+-            for (int ir1 = 0; ir1 < nr1; ir1++) {
+-                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
++            const int64_t src0_cur_start = tile_id * tile_rows;
++            const int64_t src0_cur_end   = MIN(src0_cur_start + tile_rows, ne01);
++            const int64_t ncols          = src0_cur_end - src0_cur_start;
+ 
+-                const int id = row_mapping.i1;  // selected expert index
++            if (ncols > 0) {
++                const char * src0_tile = (const char *) src0->data + (size_t) cur_a * nb02 + (size_t) src0_cur_start * nb01;
+ 
+-                const int64_t i11 = id % ne11;
+-                const int64_t i12 = row_mapping.i2;  // row index in src1
++                if (tile_id + 1 == n_tiles_per_expert && exp_idx + 1 < n_active) {
++                    const char * next_exp = (const char *) src0->data + (size_t) active_experts[exp_idx + 1] * nb02;
++                    __builtin_prefetch(next_exp,       0, 1);
++                    __builtin_prefetch(next_exp + 64,  0, 1);
++                    __builtin_prefetch(next_exp + 128, 0, 1);
++                    __builtin_prefetch(next_exp + 192, 0, 1);
++                }
+ 
+-                const int64_t i1 = id;               // selected expert index
+-                const int64_t i2 = i12;              // row
++                int64_t ir1 = 0;
++                if (nr1 >= 4 && thr_f32_pack != nullptr && ncols <= 64) {
++                    alignas(64) float tile_dst[4 * 64];
++                    for (; ir1 + 3 < nr1; ir1 += 4) {
++                        const mmid_row_mapping rm0 = MMID_MATRIX_ROW(cur_a, ir1 + 0);
++                        const mmid_row_mapping rm1 = MMID_MATRIX_ROW(cur_a, ir1 + 1);
++                        const mmid_row_mapping rm2 = MMID_MATRIX_ROW(cur_a, ir1 + 2);
++                        const mmid_row_mapping rm3 = MMID_MATRIX_ROW(cur_a, ir1 + 3);
++
++                        memcpy(thr_f32_pack + 0 * ne10, (const char *) src1->data + (rm0.i1 % ne11) * nb11 + rm0.i2 * nb12, (size_t) ne10 * sizeof(float));
++                        memcpy(thr_f32_pack + 1 * ne10, (const char *) src1->data + (rm1.i1 % ne11) * nb11 + rm1.i2 * nb12, (size_t) ne10 * sizeof(float));
++                        memcpy(thr_f32_pack + 2 * ne10, (const char *) src1->data + (rm2.i1 % ne11) * nb11 + rm2.i2 * nb12, (size_t) ne10 * sizeof(float));
++                        memcpy(thr_f32_pack + 3 * ne10, (const char *) src1->data + (rm3.i1 % ne11) * nb11 + rm3.i2 * nb12, (size_t) ne10 * sizeof(float));
++
++                        ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>(thr_f32_pack, thr_q8_pack, 4, ne10);
++
++                        gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
++                            ne00, tile_dst, ncols, src0_tile, thr_q8_pack, 4, ncols);
++
++                        memcpy((float *) ((char *) dst->data + rm0.i1 * nb1 + rm0.i2 * nb2) + src0_cur_start, tile_dst + 0 * ncols, (size_t) ncols * sizeof(float));
++                        memcpy((float *) ((char *) dst->data + rm1.i1 * nb1 + rm1.i2 * nb2) + src0_cur_start, tile_dst + 1 * ncols, (size_t) ncols * sizeof(float));
++                        memcpy((float *) ((char *) dst->data + rm2.i1 * nb1 + rm2.i2 * nb2) + src0_cur_start, tile_dst + 2 * ncols, (size_t) ncols * sizeof(float));
++                        memcpy((float *) ((char *) dst->data + rm3.i1 * nb1 + rm3.i2 * nb2) + src0_cur_start, tile_dst + 3 * ncols, (size_t) ncols * sizeof(float));
++                    }
++                }
+ 
+-                const auto * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
++                for (; ir1 < nr1; ++ir1) {
++                    const mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
++                    const int     id  = row_mapping.i1;
++                    const int64_t i11 = id % ne11;
++                    const int64_t i12 = row_mapping.i2;
++                    const char *  src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
+ 
+-                gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+-                    ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
+-                    src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
++                    gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
++                        ne00, (float *) ((char *) dst->data + (id * nb1 + i12 * nb2)) + src0_cur_start, ne01,
++                        src0_tile, src1_col, 1, ncols);
++                }
+             }
++
++            chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+         }
+ #undef MMID_MATRIX_ROW
+     }
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index ae57ace..647b208 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -478,24 +478,27 @@ struct rpc_reader {
+ };
+ 
+ static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
+-    if (!sock->send_data(&msg_size, sizeof(msg_size))) {
+-        return false;
+-    }
+-    if (!sock->send_data(msg, msg_size)) {
++    const uint64_t size64 = msg_size;
++    const rpc_iovec iov[2] = {
++        { &size64, sizeof(size64) },
++        { msg,     msg_size       },
++    };
++    if (!sock->send_iov(iov, msg_size > 0 ? 2 : 1)) {
+         return false;
+     }
+     return sock->flush();
+ }
+ 
+ static bool recv_msg(socket_ptr sock, void * msg, size_t msg_size) {
+-    uint64_t size;
+-    if (!sock->recv_data(&size, sizeof(size))) {
+-        return false;
+-    }
+-    if (size != msg_size) {
++    uint64_t size = 0;
++    const rpc_rx_iovec iov[2] = {
++        { &size, sizeof(size) },
++        { msg,   msg_size     },
++    };
++    if (!sock->recv_iov(iov, msg_size > 0 ? 2 : 1)) {
+         return false;
+     }
+-    return sock->recv_data(msg, msg_size);
++    return size == msg_size;
+ }
+ 
+ static bool recv_msg(socket_ptr sock, std::vector<uint8_t> & input) {
+@@ -533,18 +536,15 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
+ // request_data is input followed by an optional payload, so large data does not need to be copied into input
+ // No response
+ static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
+-    uint8_t cmd_byte = cmd;
+-    if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
+-        return false;
+-    }
+-    const size_t request_size = input_size + payload_size;
+-    if (!sock->send_data(&request_size, sizeof(request_size))) {
+-        return false;
+-    }
+-    if (!sock->send_data(input, input_size)) {
+-        return false;
+-    }
+-    if (payload_size > 0 && !sock->send_data(payload, payload_size)) {
++    const uint8_t  cmd_byte     = cmd;
++    const uint64_t request_size = input_size + payload_size;
++    const rpc_iovec iov[4] = {
++        { &cmd_byte,     sizeof(cmd_byte)     },
++        { &request_size, sizeof(request_size) },
++        { input,         input_size           },
++        { payload,       payload_size         },
++    };
++    if (!sock->send_iov(iov, payload_size > 0 ? 4 : 3)) {
+         return false;
+     }
+     return sock->flush();
+@@ -560,17 +560,15 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input,
+     if (!send_rpc_cmd(sock, cmd, input, input_size)) {
+         return false;
+     }
+-    uint64_t out_size;
+-    if (!sock->recv_data(&out_size, sizeof(out_size))) {
+-        return false;
+-    }
+-    if (out_size != output_size) {
+-        return false;
+-    }
+-    if (!sock->recv_data(output, output_size)) {
++    uint64_t out_size = 0;
++    const rpc_rx_iovec iov[2] = {
++        { &out_size, sizeof(out_size) },
++        { output,    output_size      },
++    };
++    if (!sock->recv_iov(iov, output_size > 0 ? 2 : 1)) {
+         return false;
+     }
+-    return true;
++    return out_size == output_size;
+ }
+ 
+ // RPC client-side implementation
+@@ -581,6 +579,8 @@ static constexpr auto RPC_BUSY_SPIN_IDLE_TIME = std::chrono::milliseconds(100);
+ static inline void rpc_cpu_relax() {
+ #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+     __asm__ volatile("yield" ::: "memory");
++#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
++    __builtin_ia32_pause();
+ #else
+     std::this_thread::yield();
+ #endif
+@@ -625,6 +625,7 @@ public:
+             return false;
+         }
+         queue.push(value);
++        approx_size.fetch_add(1, std::memory_order_release);
+         cvar.notify_all();
+         return true;
+     }
+@@ -637,16 +638,21 @@ public:
+         }
+         *out = queue.front();
+         queue.pop();
++        approx_size.fetch_sub(1, std::memory_order_relaxed);
+         return true;
+     }
+ 
+     bool try_pop(T* out) {
++        if (approx_size.load(std::memory_order_acquire) == 0) {
++            return false;
++        }
+         std::unique_lock<std::mutex> lock(mutex);
+         if (interrupted || queue.empty()) {
+             return false;
+         }
+         *out = queue.front();
+         queue.pop();
++        approx_size.fetch_sub(1, std::memory_order_relaxed);
+         return true;
+     }
+ 
+@@ -659,6 +665,7 @@ public:
+ 
+ private:
+     bool interrupted = false;
++    std::atomic<size_t> approx_size{0};
+     std::queue<T> queue;
+     std::mutex mutex;
+     std::condition_variable cvar;
+@@ -855,11 +862,15 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
+ }
+ 
+ void rpc_dispatcher::work() {
++    static const bool host_spin_default = []() {
++        const char * env = std::getenv("GGML_RPC_HOST_SPIN");
++        return env == nullptr || std::atoi(env) != 0;
++    }();
+     auto last_cmd = std::chrono::steady_clock::now();
+     while (running) {
+         rpc_msg_ptr msg_ptr;
+         // spin only while commands keep coming, so an idle dispatcher does not keep a core busy
+-        const bool spin = busy_spin_users.load(std::memory_order_relaxed) != 0 &&
++        const bool spin = (host_spin_default || busy_spin_users.load(std::memory_order_relaxed) != 0) &&
+                           std::chrono::steady_clock::now() - last_cmd < RPC_BUSY_SPIN_IDLE_TIME;
+         if (spin) {
+             if (!queue.try_pop(&msg_ptr)) {
+@@ -1208,8 +1219,9 @@ static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_ty
+     // should we query the remote server for the actual size
+     bool rpc_get = false;
+ 
+-    // See comments in init_tensor.
+-    rpc_get |= ggml_is_quantized(tensor->type) && (tensor->ne[0] % 512 != 0) && (tensor->view_src == nullptr);
++    // Query server alloc_size (cached by layout key) for all non-view static/quantized tensors so
++    // backends like OpenCL (SOA_Q alignment slack) and Hexagon (32x32 tiled weight padding) never overlap.
++    rpc_get |= (tensor->view_src == nullptr) && (ggml_is_quantized(tensor->type) || ggml_op_is_empty(tensor->op));
+ 
+     // [TAG_ALLOC_SIZE_EXPAND]
+     // ops that may require additional memory for fleeting data on certain backends
+@@ -1661,8 +1673,9 @@ public:
+     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
+ 
+     struct stored_graph {
+-        std::vector<uint8_t>   buffer;
+-        ggml_cgraph          * graph;
++        std::vector<uint8_t>       buffer;
++        ggml_cgraph              * graph = nullptr;
++        std::vector<ggml_tensor *> tensors;
+     };
+ 
+ private:
+@@ -1730,6 +1743,115 @@ private:
+     std::unordered_map<ggml_backend_buffer_t, std::unordered_set<uintptr_t>> excluded_weight_addrs;
+     std::vector<uint8_t> repack_scratch;
+ 
++    struct extra_tensor_key {
++        uintptr_t data;
++        uint32_t  type;
++        int64_t   ne0;
++        int64_t   ne1;
++        int64_t   ne2;
++        int64_t   ne3;
++        bool operator==(const extra_tensor_key & o) const {
++            return data == o.data && type == o.type &&
++                   ne0 == o.ne0 && ne1 == o.ne1 && ne2 == o.ne2 && ne3 == o.ne3;
++        }
++    };
++    struct extra_tensor_key_hash {
++        size_t operator()(const extra_tensor_key & k) const {
++            size_t h = std::hash<uintptr_t>{}(k.data);
++            h ^= (size_t) k.type * 0x9e3779b97f4a7c15ull;
++            h ^= (size_t) k.ne0  * 0xbf58476d1ce4e5b9ull;
++            h ^= (size_t) k.ne1  * 0x94d049bb133111ebull;
++            h ^= (size_t) k.ne2  * 0xff51afd7ed558ccdull;
++            h ^= (size_t) k.ne3  * 0xc4ceb9fe1a85ec53ull;
++            return h;
++        }
++    };
++    std::unordered_map<ggml_backend_buffer_t, std::unordered_map<extra_tensor_key, void *, extra_tensor_key_hash>> persisted_extras;
++    std::unordered_map<ggml_backend_buffer_t, std::unordered_map<uintptr_t, void *>> post_compute_extras;
++
++    static bool is_non_cpu_buffer(ggml_backend_buffer_t buffer) {
++        if (!buffer || !buffer->buft) {
++            return false;
++        }
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buffer->buft);
++        return dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
++    }
++
++    static bool is_hexagon_buffer(ggml_backend_buffer_t buffer) {
++        if (!buffer || !buffer->buft) {
++            return false;
++        }
++        const char * name = ggml_backend_buft_name(buffer->buft);
++        return name && strncmp(name, "HTP", 3) == 0;
++    }
++
++    static extra_tensor_key make_extra_key(const ggml_tensor * t) {
++        return { reinterpret_cast<uintptr_t>(t->data), (uint32_t) t->type, t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
++    }
++
++    void ensure_non_cpu_extra(ggml_tensor * t, bool for_get_tensor = false) {
++        if (!t || !is_non_cpu_buffer(t->buffer) || !t->data) {
++            return;
++        }
++        ggml_backend_buffer_t buf = t->buffer;
++        if (t->view_src != nullptr) {
++            ensure_non_cpu_extra(t->view_src, for_get_tensor);
++            if (!is_hexagon_buffer(buf) && buf->iface.init_tensor) {
++                buf->iface.init_tensor(buf, t);
++            }
++            return;
++        }
++        if (for_get_tensor) {
++            auto bit = post_compute_extras.find(buf);
++            if (bit != post_compute_extras.end()) {
++                auto pit = bit->second.find(reinterpret_cast<uintptr_t>(t->data));
++                if (pit != bit->second.end()) {
++                    t->extra = pit->second;
++                    return;
++                }
++            }
++        }
++        if (is_hexagon_buffer(buf) &&
++            ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
++            !for_get_tensor) {
++            t->extra = nullptr;
++            return;
++        }
++        const extra_tensor_key key = make_extra_key(t);
++        auto & bmap = persisted_extras[buf];
++        auto it = bmap.find(key);
++        if (it != bmap.end()) {
++            t->extra = it->second;
++            return;
++        }
++        if (buf->iface.init_tensor) {
++            buf->iface.init_tensor(buf, t);
++        }
++        bmap[key] = t->extra;
++    }
++
++    void save_non_cpu_extra(const ggml_tensor * t, bool after_compute = false) {
++        if (!t || !is_non_cpu_buffer(t->buffer) || !t->data) {
++            return;
++        }
++        ggml_backend_buffer_t buf = t->buffer;
++        void * eff_extra = t->extra;
++        if (eff_extra == nullptr && is_hexagon_buffer(buf) && t->view_src != nullptr) {
++            const ggml_tensor * r = t->view_src;
++            while (r->view_src != nullptr) {
++                r = r->view_src;
++            }
++            eff_extra = r->extra;
++        }
++        if (after_compute) {
++            post_compute_extras[buf][reinterpret_cast<uintptr_t>(t->data)] = eff_extra;
++        }
++        if (t->view_src == nullptr &&
++            (!is_hexagon_buffer(buf) || ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_COMPUTE)) {
++            persisted_extras[buf][make_extra_key(t)] = t->extra;
++        }
++    }
++
+     void free_repacked_buffer(ggml_backend_buffer_t buffer) {
+         auto it = repacked_weights.find(buffer);
+         if (it != repacked_weights.end()) {
+@@ -1741,6 +1863,8 @@ private:
+             repacked_weights.erase(it);
+         }
+         excluded_weight_addrs.erase(buffer);
++        persisted_extras.erase(buffer);
++        post_compute_extras.erase(buffer);
+     }
+ 
+     void invalidate_repacked_range(ggml_backend_buffer_t buffer, const void * data, size_t size) {
+@@ -2234,7 +2358,9 @@ bool rpc_server::memset_tensor(const rpc_msg_memset_tensor_req & request) {
+     LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s, value: %u\n",
+             __func__, rpc_log_format_tensor(tensor).c_str(), (void *) tensor->buffer, tensor->data, request.offset,
+             rpc_log_format_size(request.size).c_str(), request.value);
++    ensure_non_cpu_extra(tensor, false);
+     ggml_backend_tensor_memset(tensor, request.value, request.offset, request.size);
++    save_non_cpu_extra(tensor, false);
+     return true;
+ }
+ 
+@@ -2365,6 +2491,15 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
+         return false;
+     }
+     invalidate_repacked_range(tensor->buffer, (const char *) tensor->data + offset, size);
++    const bool non_cpu = is_non_cpu_buffer(tensor->buffer);
++    if (non_cpu) {
++        if (ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_ANY &&
++            tensor->op == GGML_OP_NONE && tensor->flags == 0 && strncmp(tensor->name, "cache_", 6) != 0) {
++            ggml_backend_buffer_set_usage(tensor->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        }
++        post_compute_extras[tensor->buffer].erase(reinterpret_cast<uintptr_t>(tensor->data));
++        ensure_non_cpu_extra(tensor, false);
++    }
+     LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s\n",
+             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, offset,
+             rpc_log_format_size(size).c_str());
+@@ -2384,6 +2519,20 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
+         ofs.write((const char *)data.data(), size);
+         LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
+         ggml_backend_tensor_set(tensor, data.data(), offset, size);
++        save_non_cpu_extra(tensor, false);
++        return true;
++    }
++
++    if (non_cpu) {
++        // Backends such as OpenCL SOA_Q require full-tensor uploads in one ggml_backend_tensor_set call.
++        if (set_tensor_buf.size() < size) {
++            set_tensor_buf.resize(size);
++        }
++        if (size > 0 && !sock->recv_data(set_tensor_buf.data(), size)) {
++            return false;
++        }
++        ggml_backend_tensor_set(tensor, set_tensor_buf.data(), offset, size);
++        save_non_cpu_extra(tensor, false);
+         return true;
+     }
+ 
+@@ -2427,7 +2576,12 @@ bool rpc_server::set_tensor_2d(const std::vector<uint8_t> & input) {
+             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, request.offset,
+             rpc_log_format_size(request.size).c_str(), request.n_copies, request.stride);
+ 
++    if (is_non_cpu_buffer(tensor->buffer)) {
++        post_compute_extras[tensor->buffer].erase(reinterpret_cast<uintptr_t>(tensor->data));
++        ensure_non_cpu_extra(tensor, false);
++    }
+     ggml_backend_tensor_set_2d(tensor, data, request.offset, request.size, request.n_copies, request.stride, request.size);
++    save_non_cpu_extra(tensor, false);
+     return true;
+ }
+ 
+@@ -2475,7 +2629,16 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
+         return false;
+     }
+     invalidate_repacked_range(tensor->buffer, (const char *) tensor->data + request.offset, size);
++    if (is_non_cpu_buffer(tensor->buffer)) {
++        if (ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_ANY &&
++            tensor->op == GGML_OP_NONE && tensor->flags == 0 && strncmp(tensor->name, "cache_", 6) != 0) {
++            ggml_backend_buffer_set_usage(tensor->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        }
++        post_compute_extras[tensor->buffer].erase(reinterpret_cast<uintptr_t>(tensor->data));
++        ensure_non_cpu_extra(tensor, false);
++    }
+     ggml_backend_tensor_set(tensor, cached_file.data(), request.offset, size);
++    save_non_cpu_extra(tensor, false);
+     response.result = 1;
+     return true;
+ }
+@@ -2489,23 +2652,21 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
+     }
+     LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p\n", __func__, rpc_log_format_tensor(tensor).c_str(),
+             (void*)tensor->buffer, tensor->data);
+-    // Call the backend's buffer_init_tensor function
+     ggml_backend_buffer_t buffer = tensor->buffer;
+-    if (buffer && buffer->iface.init_tensor) {
++    if (!buffer) {
++        LOG_ERROR("Tensor with null buffer passed to init_tensor function\n");
++        return true;
++    }
++    if (is_non_cpu_buffer(buffer)) {
++        ensure_non_cpu_extra(tensor, false);
++        return true;
++    }
++    if (buffer->iface.init_tensor) {
+         buffer->iface.init_tensor(buffer, tensor);
+-    } else {
+-        if (!buffer) {
+-            LOG_ERROR("Tensor with null buffer passed to init_tensor function\n");
+-        }
+     }
+-
+-    if (tensor->extra != nullptr) {
+-        // This pointer can either be passed around client/server, or probably better stored server-side and kept track of.
+-        // Currently unimplemented.
+-        LOG_ERROR("tensor->extra populated by the backend, this is currently unsupported.\n");
+-        return false;
++    if (tensor->extra != nullptr && tensor->view_src == nullptr && tensor->data != nullptr) {
++        persisted_extras[buffer][make_extra_key(tensor)] = tensor->extra;
+     }
+-
+     return true;
+ }
+ 
+@@ -2519,6 +2680,7 @@ bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<
+              rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, request.offset,
+              rpc_log_format_size(request.size).c_str());
+ 
++    ensure_non_cpu_extra(tensor, true);
+     response.resize(request.size, 0);
+     ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);
+     return true;
+@@ -2534,6 +2696,7 @@ bool rpc_server::get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vecto
+             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, request.offset,
+             rpc_log_format_size(request.size).c_str(), request.n_copies, request.stride);
+ 
++    ensure_non_cpu_extra(tensor, true);
+     response.resize(request.size * request.n_copies, 0);
+     ggml_backend_tensor_get_2d(tensor, response.data(), request.offset, request.size, request.n_copies, request.stride, request.size);
+     return true;
+@@ -2553,7 +2716,10 @@ bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_co
+     LOG_DBG2("[%s] src: %s -> dst: %s\n", __func__, rpc_log_format_tensor(src).c_str(), rpc_log_format_tensor(dst).c_str());
+ 
+     invalidate_repacked_range(dst->buffer, dst->data, ggml_nbytes(src));
++    ensure_non_cpu_extra(src, true);
++    ensure_non_cpu_extra(dst, false);
+     response.result = ggml_backend_buffer_copy_tensor(src, dst);
++    save_non_cpu_extra(dst, true);
+     return true;
+ }
+ 
+@@ -2637,8 +2803,35 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
+ 
+     maybe_repack_graph_weights(device, created, graph);
+ 
++    for (ggml_tensor * t : created) {
++        if (!t || !is_non_cpu_buffer(t->buffer)) {
++            continue;
++        }
++        const ggml_tensor * root = t->view_src ? t->view_src : t;
++        const bool is_kv_cache = strncmp(root->name, "cache_", 6) == 0;
++        if (!is_kv_cache &&
++            (t->op != GGML_OP_NONE ||
++             (t->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_COMPUTE)) != 0)) {
++            ggml_backend_buffer_set_usage(t->buffer, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
++        }
++    }
++    for (ggml_tensor * t : created) {
++        if (t && t->view_src == nullptr) {
++            ensure_non_cpu_extra(t, false);
++        }
++    }
++    for (ggml_tensor * t : created) {
++        if (t && t->view_src != nullptr) {
++            ensure_non_cpu_extra(t, false);
++        }
++    }
++
++    sg.tensors = std::move(created);
+     ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
++    for (const ggml_tensor * t : sg.tensors) {
++        save_non_cpu_extra(t, true);
++    }
+     sg.graph = graph;
+     LOG_DBG3("[%s] device: %u, graph build: %.3f ms\n", __func__, device, deserialize_ms.count());
+     return true;
+@@ -2655,9 +2848,18 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
+         return false;
+     }
+     ggml_cgraph * graph = it->second.graph;
++    for (ggml_tensor * t : it->second.tensors) {
++        if (t && is_hexagon_buffer(t->buffer) &&
++            ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++            t->extra = nullptr;
++        }
++    }
+     LOG_DBG("[%s] device: %u, uid: %" PRIu64 "\n", __func__, device, request.uid);
+     ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
++    for (const ggml_tensor * t : it->second.tensors) {
++        save_non_cpu_extra(t, true);
++    }
+     return true;
+ }
+ 
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+index 9d4fe3f..cfd2c33 100644
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -12,10 +12,12 @@
+ #  include <arpa/inet.h>
+ #  include <sys/socket.h>
+ #  include <sys/types.h>
++#  include <sys/uio.h>
+ #  include <netinet/in.h>
+ #  include <netinet/tcp.h>
+ #  include <netdb.h>
+ #  include <unistd.h>
++#  include <cerrno>
+ #endif
+ #include <cstdlib>
+ #include <cstring>
+@@ -209,7 +211,9 @@ struct socket_t::impl {
+     impl(sockfd_t fd, bool listen_side = false) : use_rdma(false), listen_side(listen_side), fd(fd) {}
+     ~impl();
+     bool send_data(const void * data, size_t size);
++    bool send_iov(const rpc_iovec * iov, size_t count);
+     bool recv_data(void * data, size_t size);
++    bool recv_iov(const rpc_rx_iovec * iov, size_t count);
+     bool flush();
+     void get_caps(uint8_t * local_caps);
+     void update_caps(const uint8_t * remote_caps);
+@@ -826,6 +830,179 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
+     return true;
+ }
+ 
++bool socket_t::impl::send_iov(const rpc_iovec * iov, size_t count) {
++#if defined(_WIN32)
++    for (size_t i = 0; i < count; ++i) {
++        if (iov[i].size > 0 && !send_data(iov[i].data, iov[i].size)) {
++            return false;
++        }
++    }
++    return true;
++#else
++    if (use_rdma) {
++        for (size_t i = 0; i < count; ++i) {
++            if (iov[i].size > 0 && !send_data(iov[i].data, iov[i].size)) {
++                return false;
++            }
++        }
++        return true;
++    }
++    size_t idx = 0;
++    size_t off = 0;
++    while (idx < count) {
++        struct iovec sys_iov[8];
++        size_t n_iov = 0;
++        size_t batch_bytes = 0;
++        size_t cur_off = off;
++        for (size_t i = idx; i < count && n_iov < 8 && batch_bytes < MAX_CHUNK_SIZE; ++i) {
++            if (iov[i].size <= cur_off) {
++                cur_off = 0;
++                continue;
++            }
++            const size_t avail = iov[i].size - cur_off;
++            const size_t take  = std::min(avail, MAX_CHUNK_SIZE - batch_bytes);
++            sys_iov[n_iov].iov_base = const_cast<char *>(static_cast<const char *>(iov[i].data) + cur_off);
++            sys_iov[n_iov].iov_len  = take;
++            ++n_iov;
++            batch_bytes += take;
++            cur_off = 0;
++        }
++        if (n_iov == 0) {
++            break;
++        }
++        struct msghdr hdr = {};
++        hdr.msg_iov    = sys_iov;
++        hdr.msg_iovlen = n_iov;
++#ifdef MSG_NOSIGNAL
++        const int flags = MSG_NOSIGNAL;
++#else
++        const int flags = 0;
++#endif
++        ssize_t n = ::sendmsg(fd, &hdr, flags);
++        if (n < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            LOG_ERROR("sendmsg failed (errno=%d, batch_bytes=%zu)\n", errno, batch_bytes);
++            return false;
++        }
++        size_t rem = (size_t) n;
++        while (idx < count) {
++            if (iov[idx].size <= off) {
++                ++idx;
++                off = 0;
++                continue;
++            }
++            const size_t avail = iov[idx].size - off;
++            if (rem < avail) {
++                off += rem;
++                break;
++            }
++            rem -= avail;
++            ++idx;
++            off = 0;
++            if (rem == 0) {
++                break;
++            }
++        }
++    }
++    return true;
++#endif
++}
++
++bool socket_t::impl::recv_iov(const rpc_rx_iovec * iov, size_t count) {
++#if defined(_WIN32)
++    for (size_t i = 0; i < count; ++i) {
++        if (iov[i].size > 0 && !recv_data(iov[i].data, iov[i].size)) {
++            return false;
++        }
++    }
++    return true;
++#else
++    if (use_rdma) {
++        for (size_t i = 0; i < count; ++i) {
++            if (iov[i].size > 0 && !recv_data(iov[i].data, iov[i].size)) {
++                return false;
++            }
++        }
++        return true;
++    }
++    size_t idx = 0;
++    size_t off = 0;
++    bool did_recv = false;
++    while (idx < count) {
++        struct iovec sys_iov[8];
++        size_t n_iov = 0;
++        size_t batch_bytes = 0;
++        size_t cur_off = off;
++        for (size_t i = idx; i < count && n_iov < 8 && batch_bytes < MAX_CHUNK_SIZE; ++i) {
++            if (iov[i].size <= cur_off) {
++                cur_off = 0;
++                continue;
++            }
++            const size_t avail = iov[i].size - cur_off;
++            const size_t take  = std::min(avail, MAX_CHUNK_SIZE - batch_bytes);
++            sys_iov[n_iov].iov_base = static_cast<char *>(iov[i].data) + cur_off;
++            sys_iov[n_iov].iov_len  = take;
++            ++n_iov;
++            batch_bytes += take;
++            cur_off = 0;
++        }
++        if (n_iov == 0) {
++            break;
++        }
++        struct msghdr hdr = {};
++        hdr.msg_iov    = sys_iov;
++        hdr.msg_iovlen = n_iov;
++        ssize_t n = ::recvmsg(fd, &hdr, 0);
++        if (n < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            LOG_ERROR("recvmsg failed (errno=%d, batch_bytes=%zu)\n", errno, batch_bytes);
++            return false;
++        }
++        if (n == 0) {
++            LOG_WARN("recvmsg returned 0 (peer closed?)\n");
++            return false;
++        }
++        did_recv = true;
++        size_t rem = (size_t) n;
++        while (idx < count) {
++            if (iov[idx].size <= off) {
++                ++idx;
++                off = 0;
++                continue;
++            }
++            const size_t avail = iov[idx].size - off;
++            if (rem < avail) {
++                off += rem;
++                break;
++            }
++            rem -= avail;
++            ++idx;
++            off = 0;
++            if (rem == 0) {
++                break;
++            }
++        }
++#if defined(__linux__) && defined(TCP_QUICKACK)
++        if (idx < count && (size_t) n < batch_bytes) {
++            int qack = 1;
++            (void) setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &qack, sizeof(qack));
++        }
++#endif
++    }
++#if defined(__linux__) && defined(TCP_QUICKACK)
++    if (did_recv) {
++        int qack = 1;
++        (void) setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &qack, sizeof(qack));
++    }
++#endif
++    return true;
++#endif
++}
++
+ bool socket_t::impl::recv_data(void * data, size_t size) {
+     LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
+ #ifdef GGML_RPC_RDMA_APPLE
+@@ -975,10 +1152,18 @@ bool socket_t::send_data(const void * data, size_t size) {
+     return pimpl->send_data(data, size);
+ }
+ 
++bool socket_t::send_iov(const rpc_iovec * iov, size_t count) {
++    return pimpl->send_iov(iov, count);
++}
++
+ bool socket_t::recv_data(void * data, size_t size) {
+     return pimpl->recv_data(data, size);
+ }
+ 
++bool socket_t::recv_iov(const rpc_rx_iovec * iov, size_t count) {
++    return pimpl->recv_iov(iov, count);
++}
++
+ bool socket_t::flush() {
+     return pimpl->flush();
+ }
+diff --git a/ggml/src/ggml-rpc/transport.h b/ggml/src/ggml-rpc/transport.h
+index 59b8845..d4de4a8 100644
+--- a/ggml/src/ggml-rpc/transport.h
++++ b/ggml/src/ggml-rpc/transport.h
+@@ -10,11 +10,23 @@ typedef std::shared_ptr<socket_t> socket_ptr;
+ static constexpr size_t MAX_CHUNK_SIZE = 1024ull * 1024ull * 1024ull; // 1 GiB
+ static constexpr size_t RPC_CONN_CAPS_SIZE = 24;
+ 
++struct rpc_iovec {
++    const void * data;
++    size_t       size;
++};
++
++struct rpc_rx_iovec {
++    void * data;
++    size_t size;
++};
++
+ struct socket_t {
+     ~socket_t();
+ 
+     bool send_data(const void * data, size_t size);
++    bool send_iov(const rpc_iovec * iov, size_t count);
+     bool recv_data(void * data, size_t size);
++    bool recv_iov(const rpc_rx_iovec * iov, size_t count);
+     // Must be called at every message boundary: the RDMA transport coalesces
+     // writes into fixed-size frames and posts the trailing partial frame only
+     // here. No-op on TCP.
