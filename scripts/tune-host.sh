@@ -49,8 +49,10 @@ if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bb
 fi
 
 cat << EOF > /etc/sysctl.d/99-allm-rpc.conf
-# Keep full TCP congestion window across idle periods between LLM turns
+# Keep full TCP congestion window across idle periods between LLM turns & flush SSE/RPC tokens immediately
 net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_autocorking = 0
+net.ipv4.tcp_thin_linear_timeouts = 1
 ${CONG_LINE}
 
 # Short socket busy-polling (50 us) to trim USB RNDIS RPC round-trip wakeup latency
