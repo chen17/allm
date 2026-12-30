@@ -35,8 +35,11 @@ REMOTE_DIR="/data/local/tmp/llama-rpc-vk"
 stop_all() {
   adb start-server </dev/null >/dev/null 2>&1 || true
   echo "[cluster] Stopping dashboard, ollama-proxy and llama-server..."
-  pkill -f "^python3 .*dashboard\.py" 2>/dev/null || true
-  pkill -f "^python3 .*ollama-proxy\.py" 2>/dev/null || true
+  if systemctl --user cat allm-dashboard.service >/dev/null 2>&1; then
+    systemctl --user stop allm-dashboard.service 2>/dev/null || true
+  fi
+  pkill -f "[d]ashboard\.py" 2>/dev/null || true
+  pkill -f "[o]llama-proxy\.py" 2>/dev/null || true
   pkill -x llama-server 2>/dev/null || true
   sleep 1
   for dev in $(adb devices | awk 'NR>1 && $2=="device" {print $1}'); do
@@ -467,10 +470,14 @@ start_all() {
     </dev/null >"$PROXY_LOG" 2>&1 &
 
   echo "[cluster] Starting dashboard on http://$HOST:$DASH_PORT ..."
-  pkill -f "^python3 .*dashboard\.py" 2>/dev/null || true
-  setsid env DASH_PORT="$DASH_PORT" PROXY_PORT="$PORT" LLAMA_BACKEND_PORT="$BACKEND_PORT" LLAMA_RPC_DIR="$BASE_DIR" \
-    python3 "$BASE_DIR/dashboard.py" \
-    </dev/null >"$DASH_LOG" 2>&1 &
+  if systemctl --user cat allm-dashboard.service >/dev/null 2>&1; then
+    systemctl --user restart allm-dashboard.service
+  else
+    pkill -f "[d]ashboard\.py" 2>/dev/null || true
+    setsid env DASH_PORT="$DASH_PORT" PROXY_PORT="$PORT" LLAMA_BACKEND_PORT="$BACKEND_PORT" LLAMA_RPC_DIR="$BASE_DIR" \
+      bash -c 'while true; do python3 "'"$BASE_DIR"'/dashboard.py"; sleep 2; done' \
+      </dev/null >"$DASH_LOG" 2>&1 &
+  fi
 
   if [ "$PRELOAD_MODELS" = "1" ] && [ "${#PRELOAD_TARGETS[@]}" -gt 0 ]; then
     echo "[cluster] Queuing sequential resident model preload: ${PRELOAD_TARGETS[*]}"

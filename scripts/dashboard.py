@@ -113,6 +113,7 @@ def http_json(url, timeout=3):
 class Collector:
     def __init__(self):
         self.lock = threading.Lock()
+        self.phone_lock = threading.Lock()
         self.static = {}          # serial -> {model, android, soc}
         self.prev_cpu = {}        # serial -> (total, idle)
         self.prev_net = {}        # iface -> (t, rx, tx)
@@ -139,47 +140,55 @@ class Collector:
             self.wake.set()
 
     def adb(self, serial, script):
-        self.adb_calls += 1
-        self.adb_calls_window.append(time.time())
+        with self.phone_lock:
+            self.adb_calls += 1
+            self.adb_calls_window.append(time.time())
         return sh(["adb", "-s", serial, "shell", script])
 
     # ---------- phones ----------
     def poll_phone(self, serial, results):
-        if serial not in self.static:
+        with self.phone_lock:
+            has_static = serial in self.static
+        if not has_static:
             kv, multi = parse_kv(self.adb(serial, STATIC_SCRIPT))
             if kv:
                 kv["zc"], kv["zg"] = multi.get("zc", []), multi.get("zg", [])
-                self.static[serial] = kv
+                with self.phone_lock:
+                    self.static[serial] = kv
         kv, _ = parse_kv(self.adb(serial, FAST_SCRIPT))
         if not kv:
-            results[serial] = {"serial": serial, "online": False}
+            with self.phone_lock:
+                results[serial] = {"serial": serial, "online": False}
             return
         now = time.time()
-        slow_ts, slow = self.slow.get(serial, (0, {}))
+        with self.phone_lock:
+            slow_ts, slow = self.slow.get(serial, (0, {}))
+            st = dict(self.static.get(serial, {}))
         if now - slow_ts >= SLOW_S:
-            st = self.static.get(serial, {})
             script = SLOW_SCRIPT.replace("{cpu_zones}", " ".join(st.get("zc", [])) or "/dev/null") \
                                 .replace("{gpu_zones}", " ".join(st.get("zg", [])) or "/dev/null")
             skv, _ = parse_kv(self.adb(serial, script))
             if skv:
                 slow_ts, slow = now, skv
-                self.slow[serial] = (slow_ts, slow)
+                with self.phone_lock:
+                    self.slow[serial] = (slow_ts, slow)
         cpu_pct = None
         parts = kv.get("stat", "").split()
         if len(parts) >= 8:
             vals = [int(x) for x in parts[1:9]]
             total, idle = sum(vals), vals[3] + vals[4]
-            prev = self.prev_cpu.get(serial)
-            if prev and total > prev[0]:
-                cpu_pct = round(100.0 * (1 - (idle - prev[1]) / (total - prev[0])), 1)
-            self.prev_cpu[serial] = (total, idle)
+            with self.phone_lock:
+                prev = self.prev_cpu.get(serial)
+                if prev and total > prev[0]:
+                    cpu_pct = round(100.0 * (1 - (idle - prev[1]) / (total - prev[0])), 1)
+                self.prev_cpu[serial] = (total, idle)
         tc = [to_int(x) / 1000 for x in slow.get("tc", "").split() if to_int(x) > 0]
         tg = [to_int(x) / 1000 for x in slow.get("tg", "").split() if to_int(x) > 0]
         rpc_cmd = kv.get("rpc_cmd", "")
         dev = re.search(r"-d (\S+)", rpc_cmd)
         thr = re.search(r"-t (\d+)", rpc_cmd)
         ip = slow.get("ip", "")
-        results[serial] = {
+        entry = {
             "serial": serial,
             "online": True,
             "cpu_pct": cpu_pct,
@@ -201,6 +210,8 @@ class Collector:
             "ip": ip.split("/")[0],
             "slow_age_s": round(now - slow_ts) if slow_ts else None,
         }
+        with self.phone_lock:
+            results[serial] = entry
 
     def host_ifaces(self):
         """Map /24 subnet prefix (e.g. '10.x.y') -> host interface via /proc/net/route.
@@ -235,6 +246,21 @@ class Collector:
         # host rx = phone -> host, host tx = host -> phone
         return round((rx - prev[1]) / dt / 1024, 1), round((tx - prev[2]) / dt / 1024, 1)
 
+    def listening_ports(self):
+        """Read listening TCP ports directly from /proc/net/tcp{,6} without forking pgrep/ss."""
+        ports = set()
+        for p in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    next(f, None)
+                    for line in f:
+                        cols = line.split()
+                        if len(cols) >= 4 and cols[3] == "0A":
+                            ports.add(int(cols[1].rsplit(":", 1)[-1], 16))
+            except Exception:
+                pass
+        return ports
+
     # ---------- host ----------
     def host_stats(self):
         cpu_pct = None
@@ -254,14 +280,14 @@ class Collector:
                     mem[k] = int(v.split()[0])
         except Exception:
             pass
-        procs = sh(["pgrep", "-af", "llama-server|ollama-proxy.py|dashboard.py"])
+        ports = self.listening_ports()
         return {
             "cpu_pct": cpu_pct,
             "mem_total_kb": mem.get("MemTotal", 0),
             "mem_avail_kb": mem.get("MemAvailable", 0),
             "load": open("/proc/loadavg").read().split()[:3],
-            "llama_server": "llama-server" in procs,
-            "proxy": "ollama-proxy.py" in procs,
+            "llama_server": BACKEND_PORT in ports,
+            "proxy": PROXY_PORT in ports,
         }
 
     def rpc_order(self):
@@ -332,10 +358,13 @@ class Collector:
 
         ifaces = self.host_ifaces()
         order = self.rpc_order()
+        with self.phone_lock:
+            results_snap = {k: dict(v) for k, v in results.items()}
+            static_snap = {k: dict(v) for k, v in self.static.items()}
         phones = []
-        for serial in sorted(results):
-            ph = results[serial]
-            ph.update({k: v for k, v in self.static.get(serial, {}).items() if k not in ("zc", "zg")})
+        for serial in sorted(results_snap):
+            ph = results_snap[serial]
+            ph.update({k: v for k, v in static_snap.get(serial, {}).items() if k not in ("zc", "zg")})
             ph["label"] = mask(serial)
             prefix = ".".join(ph.get("ip", "").split(".")[:3])
             iface = ifaces.get(prefix)
@@ -450,12 +479,14 @@ class Collector:
 
     def publish_meta(self, interval):
         now = time.time()
-        calls_min = sum(1 for t in self.adb_calls_window if now - t < 60)
+        with self.phone_lock:
+            calls_min = sum(1 for t in self.adb_calls_window if now - t < 60)
+            calls_tot = self.adb_calls
         with self.lock:
             self.snapshot["power"] = {
                 "mode": self.mode, "phone_poll_s": interval, "slow_s": SLOW_S,
                 "viewer_timeout_s": VIEWER_TIMEOUT_S, "adb_calls_last_min": calls_min,
-                "adb_calls_total": self.adb_calls, "always_on": ALWAYS_ON,
+                "adb_calls_total": calls_tot, "always_on": ALWAYS_ON,
             }
 
 
@@ -558,25 +589,35 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, code, body, ctype):
+    def _send(self, code, body, ctype, head_only=False):
         raw = body.encode("utf-8") if isinstance(body, str) else body
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_HEAD(self):
+        return self._route(head_only=True)
 
     def do_GET(self):
+        return self._route(head_only=False)
+
+    def _route(self, head_only=False):
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
-            return self._send(200, HTML, "text/html; charset=utf-8")
+            return self._send(200, HTML, "text/html; charset=utf-8", head_only=head_only)
         if path == "/stats.json":
             COLLECTOR.viewed()
             with COLLECTOR.lock:
                 data = json.dumps(COLLECTOR.snapshot, ensure_ascii=False)
-            return self._send(200, data, "application/json; charset=utf-8")
-        return self._send(404, "not found", "text/plain")
+            return self._send(200, data, "application/json; charset=utf-8", head_only=head_only)
+        return self._send(404, "not found", "text/plain", head_only=head_only)
 
 
 if __name__ == "__main__":
