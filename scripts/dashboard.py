@@ -125,7 +125,17 @@ class Collector:
         self.pending = {}
         self.requests = deque(maxlen=60)
         self.totals = {"gen_tokens": 0, "prompt_tokens": 0, "requests": 0}
-        self.snapshot = {}
+        self.snapshot = {
+            "host": {"llama_server": False, "proxy": False, "mem_total_kb": 0, "mem_avail_kb": 0, "load": [], "hist_cpu": []},
+            "phones": [],
+            "models": [],
+            "loaded_models": [],
+            "proxy": {"inflight": 0, "total": 0, "errors": 0},
+            "recent_http": [],
+            "recent_gen": [],
+            "totals": dict(self.totals),
+            "cluster": {"phones_online": 0, "rpc_running": 0, "mem_total_kb": 0, "mem_avail_kb": 0, "rss_kb": 0},
+        }
         self.slow = {}            # serial -> (ts, dict) cached slow-tier metrics
         self.last_view = 0.0
         self.wake = threading.Event()
@@ -544,17 +554,18 @@ function bar(p,c){return `<div class="bar"><i style="width:${Math.min(100,Math.m
 async function tick(){
  let s;try{s=await (await fetch('stats.json',{cache:'no-store'})).json()}catch(e){$('status').textContent='dashboard 離線';return}
  $('clock').textContent=new Date().toLocaleString();
- const busy=(s.proxy.inflight||0)>0, c=s.cluster, last=(s.recent_gen||[])[0]||{};
- $('status').innerHTML=`<span class="dot" style="background:${s.host.llama_server?(busy?'var(--warn)':'var(--ok)'):'var(--bad)'}"></span>`+
-   (s.host.llama_server?(busy?`生成中（${s.proxy.inflight} 個請求）`:'閒置'):'llama-server 未執行')+
+ const proxy=s.proxy||{}, host=s.host||{}, c=s.cluster||{}, totals=s.totals||{gen_tokens:0};
+ const busy=(proxy.inflight||0)>0, last=(s.recent_gen||[])[0]||{};
+ $('status').innerHTML=`<span class="dot" style="background:${host.llama_server?(busy?'var(--warn)':'var(--ok)'):'var(--bad)'}"></span>`+
+   (host.llama_server?(busy?`生成中（${proxy.inflight} 個請求）`:'閒置'):'llama-server 未執行')+
    (s.power?` · <span class="mut">省電模式：${{active:'快速',idle:'慢速',paused:'暫停'}[s.power.mode]||s.power.mode}`+
      `${s.power.phone_poll_s?`（手機每 ${s.power.phone_poll_s}s）`:''} · adb ${s.power.adb_calls_last_min}/分</span>`:'');
  const lm=s.loaded_models&&s.loaded_models.length?s.loaded_models:(s.loaded_model?[s.loaded_model]:[]);
  const lmHtml=lm.length>1?`<span style="font-size:13px;line-height:1.35;display:block">${lm.join('<br>')}</span>`:(lm[0]||'—');
- const k=[[`常駐模型 (${lm.length})`,lmHtml],["在線手機 / RPC",`${c.phones_online} / ${c.rpc_running}`],
-  ["叢集記憶體使用",`${gb(c.rss_kb)} / ${gb(c.mem_total_kb)} GB`],["剩餘可用",`${gb(c.mem_avail_kb)} GB`],
+ const k=[[`常駐模型 (${lm.length})`,lmHtml],["在線手機 / RPC",`${c.phones_online??0} / ${c.rpc_running??0}`],
+  ["叢集記憶體使用",`${gb(c.rss_kb||0)} / ${gb(c.mem_total_kb||0)} GB`],["剩餘可用",`${gb(c.mem_avail_kb||0)} GB`],
   ["上次生成",last.tg_tps?`${last.tg_tps.toFixed(2)} tok/s`:'—'],["上次 Prompt",last.pp_tps?`${last.pp_tps.toFixed(1)} tok/s`:'—'],
-  ["累計生成 tokens",s.totals.gen_tokens.toLocaleString()],["API 請求 / 錯誤",`${s.proxy.total??0} / ${s.proxy.errors??0}`]];
+  ["累計生成 tokens",(totals.gen_tokens||0).toLocaleString()],["API 請求 / 錯誤",`${proxy.total??0} / ${proxy.errors??0}`]];
  $('kpis').innerHTML=k.map(([l,v])=>`<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div></div>`).join('');
  $('phones').innerHTML=s.phones.map((p,i)=>{if(!p.online)return `<div class="card ph"><h3>${p.label}<span class="tag off">離線</span></h3></div>`;
   const memUsed=100*(1-p.mem_avail_kb/p.mem_total_kb);
