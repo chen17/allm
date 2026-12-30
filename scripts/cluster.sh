@@ -94,12 +94,8 @@ ensure_rndis_ip() {
   fi
 }
 
-detect_threads() {
+count_big_cores() {
   local dev="$1"
-  if [ "$RPC_THREADS" != "auto" ]; then
-    echo "$RPC_THREADS"
-    return
-  fi
   local big
   big=$(adb -s "$dev" shell '
     n=0
@@ -109,7 +105,18 @@ detect_threads() {
       [ "$v" -gt 2200000 ] && n=$((n + 1))
     done
     echo "$n"
-  ' 2>/dev/null | tr -d '\r' || true)
+  ' </dev/null 2>/dev/null | tr -d '\r' || true)
+  echo "${big:-0}"
+}
+
+detect_threads() {
+  local dev="$1"
+  if [ "$RPC_THREADS" != "auto" ]; then
+    echo "$RPC_THREADS"
+    return
+  fi
+  local big
+  big=$(count_big_cores "$dev")
   if [ -z "$big" ] || [ "$big" -le 0 ] || [ "$big" -gt 6 ]; then
     echo 6
   else
@@ -220,21 +227,26 @@ calc_device_fit_target() {
 generate_presets() {
   local rpc_csv="$1"
   local fit_csv="$2"
-  shift 2
-  local -a rpcs=() fits=()
+  local mem_csv="${3:-}"
+  local -a rpcs=() fits=() mems=()
   IFS=',' read -r -a rpcs <<< "$rpc_csv"
   IFS=',' read -r -a fits <<< "$fit_csv"
+  IFS=',' read -r -a mems <<< "$mem_csv"
   local n_devs="${#rpcs[@]}"
 
   # Pool 1: top 3 flagship devices (or all devices if <3) for 35B models
   local pool1_rpc="$rpc_csv"
   local pool1_fit="$fit_csv"
+  local pool1_use_custom_split=0
   if [ "$n_devs" -ge 3 ]; then
     pool1_rpc="${rpcs[0]},${rpcs[1]},${rpcs[2]}"
     if [ "$RPC_DEVICE" = "Vulkan0" ]; then
       pool1_fit="8200,8200,8200"
     else
       pool1_fit="${fits[0]},${fits[1]},${fits[2]}"
+      if [ "${mems[0]:-0}" -ge 14000 ] && [ "${mems[1]:-0}" -ge 14000 ] && [ "${mems[2]:-0}" -ge 14000 ]; then
+        pool1_use_custom_split=1
+      fi
     fi
   fi
 
@@ -264,6 +276,17 @@ PRE
   if [ -f "$MODELS_DIR/gemma-4-e2b-it/gemma-4-E2B-it-Q4_0.gguf" ] && [ "$n_devs" -ge 6 ]; then
     PRELOAD_TARGETS+=("gemma-4-e2b-it")
   fi
+  local pool1_placement_cfg="fit-target = $pool1_fit"
+  if [ "$pool1_use_custom_split" = "1" ]; then
+    # Stage 3 optimal topology-aware 3x SM8750 placement: 15 layers each on RPC0/RPC1 (Native 20G USB 3.2)
+    # and 10 layers + 248K-vocab output.weight head on RPC2 (PCIe-switch USB), with 0 host CPU layers.
+    pool1_placement_cfg=$'fit = off\nn-gpu-layers = 99\ntensor-split = '"${POOL1_TENSOR_SPLIT:-15,15,10}"
+  fi
+  local pool1_mtp_cfg=""
+  if [ "${ENABLE_MTP:-0}" = "1" ]; then
+    pool1_mtp_cfg=$'\nspec-type = draft-mtp\nspec-draft-n-max = 1'
+  fi
+
   if [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf" ]; then
     cat << PRE >> "$PRESET_FILE"
 
@@ -271,9 +294,7 @@ PRE
 model = $MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf
 mmproj = $MODELS_DIR/qwen4-35b-tw-ud35-vl/mmproj-F16.gguf
 rpc = $pool1_rpc
-fit-target = $pool1_fit
-spec-type = draft-mtp
-spec-draft-n-max = 1
+${pool1_placement_cfg}${pool1_mtp_cfg}
 PRE
     PRELOAD_TARGETS+=("qwen4-35b-tw-ud35-vl-64k")
   fi
@@ -284,10 +305,7 @@ PRE
 [qwen4-35b-tw-dpo-v2]
 model = $MODELS_DIR/qwen4-35b-tw-dpo-v2.gguf
 rpc = $pool1_rpc
-fit-target = $pool1_fit
-# built-in MTP head, 1 draft token: +11% decode (n=2/3 were slower)
-spec-type = draft-mtp
-spec-draft-n-max = 1
+${pool1_placement_cfg}${pool1_mtp_cfg}
 PRE
     if [ ! -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf" ]; then
       PRELOAD_TARGETS+=("qwen4-35b-tw-dpo-v2")
@@ -418,6 +436,7 @@ start_all() {
 
   local rpc_list=()
   local fit_list=()
+  local mem_list=()
   local idx=0
   local raw_devs all_devs
   raw_devs=$(adb devices | awk 'NR>1 && $2=="device" {print $1}')
@@ -475,8 +494,10 @@ start_all() {
       rndis_ip=$(ensure_rndis_ip "$dev")
     fi
 
-    local dev_threads
+    local dev_big_cores dev_threads dev_total_mib
+    dev_big_cores=$(count_big_cores "$dev")
     dev_threads=$(detect_threads "$dev")
+    dev_total_mib=$(adb -s "$dev" shell "awk '/^MemTotal:/ {printf \"%d\", \$2/1024}' /proc/meminfo 2>/dev/null" </dev/null | tr -d '\r' || echo 0)
 
     adb -s "$dev" shell "settings put global sem_enhanced_cpu_responsiveness 1 2>/dev/null || true; settings put global restricted_device_performance '0, 0' 2>/dev/null || true; pkill -f '[g]gml-rpc-server' 2>/dev/null || true; am kill-all 2>/dev/null || true" >/dev/null 2>&1 || true
     for _ in $(seq 1 10); do
@@ -487,20 +508,42 @@ start_all() {
     local dev_fit
     dev_fit=$(calc_device_fit_target "$dev")
 
-    local rpc_env="ADSP_LIBRARY_PATH=$dev_remote_dir LD_LIBRARY_PATH=$dev_remote_dir HOME=$dev_remote_dir XDG_CACHE_HOME=$dev_remote_dir/cache GGML_HEXAGON_MBUF=${HEXAGON_MBUF:-1024M:1024M:2400M} GGML_RPC_POLL=${RPC_POLL:-50} GGML_RPC_CPUMASK=${RPC_CPUMASK:-off} GGML_RPC_STRICT_CPU=${RPC_STRICT_CPU:-0}"
+    # Stage 4 optimal threadpool defaults: on 8-big-core flagship SoCs (SM8750 Oryon / MT6991Z),
+    # isolate cpu0..1 for USB RNDIS softirq (cpumask=auto -> cpu2..7) and enable 110 ms active-window
+    # spin on multi-phone pipeline nodes to prevent inter-token C-state/DVFS clock collapse (0% CPU when idle).
+    local dev_cpumask="${RPC_CPUMASK:-}"
+    local dev_spin_ms="${RPC_SPIN_MS:-}"
+    if [ -z "$dev_cpumask" ]; then
+      if [ "${dev_big_cores:-0}" -ge 8 ]; then
+        dev_cpumask="auto"
+      else
+        dev_cpumask="off"
+      fi
+    fi
+    if [ -z "$dev_spin_ms" ]; then
+      if [ "${dev_big_cores:-0}" -ge 8 ] && [ "${#rpc_list[@]}" -lt 3 ]; then
+        dev_spin_ms=110
+      else
+        dev_spin_ms=0
+      fi
+    fi
+
+    local rpc_env="ADSP_LIBRARY_PATH=$dev_remote_dir LD_LIBRARY_PATH=$dev_remote_dir HOME=$dev_remote_dir XDG_CACHE_HOME=$dev_remote_dir/cache GGML_HEXAGON_MBUF=${HEXAGON_MBUF:-1024M:1024M:2400M} GGML_RPC_POLL=${RPC_POLL:-50} GGML_RPC_SPIN_MS=$dev_spin_ms GGML_RPC_CPUMASK=$dev_cpumask GGML_RPC_STRICT_CPU=${RPC_STRICT_CPU:-0} GGML_RPC_PRIO=${RPC_PRIO:-0} GGML_RPC_PROFILE=${RPC_PROFILE:-0} GGML_RPC_PROFILE_EVERY=${RPC_PROFILE_EVERY:-40} GGML_MOE_PROFILE=${MOE_PROFILE:-0} GGML_MOE_PROFILE_EVERY=${MOE_PROFILE_EVERY:-40}"
     if [ -n "$rndis_ip" ]; then
-      echo "[cluster] Starting RPC ($dev_rpc_device -t $dev_threads, fit-target=${dev_fit}MiB) on $dev ($model) -> direct USB RNDIS ${rndis_ip}:50052..."
+      echo "[cluster] Starting RPC ($dev_rpc_device -t $dev_threads, spin=${dev_spin_ms}ms, mask=$dev_cpumask, fit-target=${dev_fit}MiB) on $dev ($model) -> direct USB RNDIS ${rndis_ip}:50052..."
       adb -s "$dev" shell "nohup sh -c 'cd $dev_remote_dir && $rpc_env exec ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d $dev_rpc_device -t $dev_threads -c' </dev/null >$dev_remote_dir/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
       rpc_list+=("${rndis_ip}:50052")
       fit_list+=("$dev_fit")
+      mem_list+=("${dev_total_mib:-0}")
     else
       local port=$((BASE_RPC_PORT + idx))
       idx=$((idx + 1))
-      echo "[cluster] Starting RPC ($dev_rpc_device -t $dev_threads, fit-target=${dev_fit}MiB) on $dev ($model) -> adb forward 127.0.0.1:$port..."
+      echo "[cluster] Starting RPC ($dev_rpc_device -t $dev_threads, spin=${dev_spin_ms}ms, mask=$dev_cpumask, fit-target=${dev_fit}MiB) on $dev ($model) -> adb forward 127.0.0.1:$port..."
       adb -s "$dev" shell "nohup sh -c 'cd $dev_remote_dir && $rpc_env exec ./ggml-rpc-server -H 127.0.0.1 -p 50052 -d $dev_rpc_device -t $dev_threads -c' </dev/null >$dev_remote_dir/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
       adb -s "$dev" forward "tcp:$port" tcp:50052 >/dev/null
       rpc_list+=("127.0.0.1:$port")
       fit_list+=("$dev_fit")
+      mem_list+=("${dev_total_mib:-0}")
     fi
   done
 
@@ -510,10 +553,11 @@ start_all() {
   fi
 
   sleep 2
-  local rpc_csv fit_csv
+  local rpc_csv fit_csv mem_csv
   rpc_csv=$(IFS=,; echo "${rpc_list[*]}")
   fit_csv=$(IFS=,; echo "${fit_list[*]}")
-  generate_presets "$rpc_csv" "$fit_csv"
+  mem_csv=$(IFS=,; echo "${mem_list[*]}")
+  generate_presets "$rpc_csv" "$fit_csv" "$mem_csv"
 
   echo "[cluster] Verifying RPC devices ($rpc_csv):"
   LD_LIBRARY_PATH="$HOST_DIR" "$HOST_DIR/llama-server" --rpc "$rpc_csv" --list-devices
@@ -533,6 +577,8 @@ start_all() {
 
   echo "[cluster] Starting llama-server backend on 127.0.0.1:$BACKEND_PORT (preset: $PRESET_FILE, models-max: $eff_models_max)..."
   setsid env LD_LIBRARY_PATH="$HOST_DIR" \
+    GGML_RPC_PROFILE="${RPC_PROFILE:-0}" \
+    GGML_RPC_PROFILE_EVERY="${RPC_PROFILE_EVERY:-40}" \
     "$HOST_DIR/llama-server" \
       --host 127.0.0.1 \
       --port "$BACKEND_PORT" \

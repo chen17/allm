@@ -53,12 +53,13 @@ curl -L --fail -o android-ndk-r29-linux.zip \
 unzip -q android-ndk-r29-linux.zip
 ```
 
-### Apply Patches (Qualcomm Adreno 830 Vulkan MMVQ + Server-Side RPC KleidiAI/`I8MM` Repack + Persistent Threadpool/`TCP_QUICKACK` + Scatter-Gather IOV / MoE Work-Stealing / Hexagon-OpenCL RPC)
+### Apply Patches (Qualcomm Adreno 830 Vulkan MMVQ + Server-Side RPC KleidiAI/`I8MM` Repack + Persistent Threadpool/`TCP_QUICKACK` + Scatter-Gather IOV / MoE Work-Stealing / Hexagon-OpenCL RPC + Micro-RPC & MoE Trace Profiler / Active Spin-Window)
 ```bash
 git -C llama.cpp apply /path/to/allm/patches/vulkan-qualcomm-mmvq.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-kleidiai-repack.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-threadpool-quickack.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-iov-moe-npu.patch
+git -C llama.cpp apply /path/to/allm/patches/rpc-moe-trace-profiler.patch
 ```
 
 ### Build Host Zen 4 `libggml-rpc.so` (`sendmsg`/`recvmsg` Scatter-Gather IOV + Adaptive Host Dispatcher Spin)
@@ -178,6 +179,12 @@ adb -s <SERIAL> shell "uname -r; dumpsys SurfaceFlinger | grep -i Adreno | head 
 # Profile per-op Vulkan timings on a phone RPC node
 GGML_VK_PERF_LOGGER=1 GGML_VK_PERF_LOGGER_FREQUENCY=10 \
   ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d Vulkan0 -c
+
+# Run 5-stage Micro-RPC Trace, MoE Expert/Layer/Barrier Profiler, Layer Placement, Threadpool & Regression Suite
+python3 /path/to/allm/bench/allm_profiler.py --mode trace --out /tmp/allm_trace.json
+python3 /path/to/allm/bench/allm_profiler.py --mode placement --out /tmp/allm_placement.json
+python3 /path/to/allm/bench/allm_profiler.py --mode threadpool --out /tmp/allm_threadpool.json
+python3 /path/to/allm/bench/allm_profiler.py --mode regression --max-tokens 512 --out /tmp/allm_regression.json
 
 # Benchmark host vs RPC directly
 LD_LIBRARY_PATH=~/llama-rpc/host ~/llama-rpc/host/llama-bench \

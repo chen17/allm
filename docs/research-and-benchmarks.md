@@ -381,3 +381,98 @@ Building on the persistent RPC threadpool, three structural optimizations ([`pat
 - **For `≤ 2.8 GiB` single-phone models (`Gemma-4-E2B`, `Qwen-4B Q4_K_M`) on `SM8750`/`SM8550`**: **`RPC_DEVICE=HTP0`** is a massive win (**5×–12× faster prefill** up to `1,312 tok/s` over RPC and **+2% to +11% faster decode** up to `27.7 tok/s` while leaving the ARM CPU completely idle).
 - **For `≤ 6.5 GiB/phone` models**: **`RPC_DEVICE=GPUOpenCL`** completely outperforms Vulkan (`3.5×` faster) and delivers `3×` faster prefill than CPU, though Oryon `KleidiAI I8MM` slightly edges OpenCL on single-token decode (`24.87` vs `21.62 tok/s`) over RPC.
 - **For large `13.6–35+ GB` flagship models (`Qwen4-35B-TW-UD35-VL` at `34.1 GiB` + `128K` KV)**: Because Hexagon v79 uses a 32-bit cDSP address space (`DMA64 disabled`, `max_vmem = 3.18 GiB` per phone = `~8.4 GiB` max across 3 phones) and Android's OpenCL driver caps global memory at `6.5 GiB/phone` (`19.5 GiB` across 3 phones), `34.1 GiB` `Qwen4-35B` cannot fit purely inside `HTP0` or `GPUOpenCL`; **`Oryon CPU KleidiAI + MoE Work-Stealing` (`45.3 GiB` across 3 phones)** remains the optimal default production backend for the `3 + 1 + 1 + 1` 4-model resident cluster.
+
+---
+
+## 14. Five-Stage Profiler & Optimization Roadmap (`7.84 → 9.60–10.60 tok/s` on `Qwen4-35B-TW-UD35-VL`)
+
+To push 3-phone `Qwen4-35B-TW-UD35-VL` (`34.1 GiB` `UD-Q4_K_XL`, `0` host CPU layers) decisively beyond `8 tok/s` in sustained long-context decode, we built an env-gated zero-overhead instrumentation patch ([`patches/rpc-moe-trace-profiler.patch`](../patches/rpc-moe-trace-profiler.patch)) and automated 5-stage benchmark harness ([`bench/allm_profiler.py`](../bench/allm_profiler.py)).
+
+### 14.1 Stage 1 — Micro-RPC Trace Profiler (`GGML_RPC_PROFILE=1`)
+
+Instrumenting both host `rpc_dispatcher` (`[RPC-PROF-HOST]`) and phone `rpc_serve_client` (`[RPC-PROF-SRV]`) across a steady-state 40-token decode window (`109.4 ms/token` = `9.14 tok/s` pure 1-token decode) decomposed every micro-RPC per generated token:
+
+| Endpoint & USB Topology | Assigned Layers (`fit 3800`) | `SET_TENSOR` / tok | `GRAPH_RECOMPUTE` / tok | `GET_TENSOR` / tok (Bytes) | Phone Compute (`exec_us`/tok) | Host Blocking `wire_us`/tok | Pure USB RNDIS Wire Latency |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`RPC0`** (Native AMD `20G` USB 3.2) | `blk.0 .. blk.14` (`15× Q5_K`) | `13.0` (`21.8 KB`) | `1.0` (`12 B`) | `1.0` (`32,768 B` hidden) | **`31.18 ms`** | `32.56 ms` | **`1.21 ms`** (`0.17 ms` copy) |
+| **`RPC1`** (Native AMD `20G` USB 3.2) | `blk.15 .. blk.27` (`1×Q5_K + 12×Q6_K`) | `12.0` (`37.9 KB`) | `1.0` (`12 B`) | `1.0` (`32,768 B` hidden) | **`27.12 ms`** | `28.27 ms` | **`0.97 ms`** (`0.18 ms` copy) |
+| **`RPC2`** (4-Hop PCIe-Switch USB) | `blk.28 .. blk.39` (`12× Q6_K`) + `output` | `13.0` (`38.2 KB`) | `1.0` (`12 B`) | `1.0` (**`993,280 B` logits**) | **`31.19 ms`** | **`45.29 ms`** | **`13.04 ms`** (`1.06 ms` copy) |
+| **Cluster Total / Token** | **40 Layers + `248,320` Vocab Head** | **`38.0` async calls** | **`3.0` async calls** | **`3.0` sync calls (`1.06 MB`)** | **`89.49 ms` (81.8%)** | **`106.12 ms`** | **`15.22 ms` (13.9%)** |
+
+**Key Stage 1 Findings**:
+1. **Exactly `44` Micro-RPCs (+ `26` queue syncs) per Token in Pure Decode**: `38× SET_TENSOR` + `3× GRAPH_RECOMPUTE` (`12 B` each, 100% cached graph hit rate!) are pipelined asynchronously (`< 80 µs/tok` host enqueue overhead), and `sendmsg`/`recvmsg` scatter-gather + `TCP_QUICKACK` reduced inter-phone `32 KB` hidden-state hops to **`0.97–1.21 ms`**.
+2. **Why `draft-mtp` Regressed (`7.47–7.84 tok/s` vs `9.14–9.39 tok/s` Without MTP)**:
+   - Under `draft-mtp`, the MTP draft subgraph builds transient `cgraph` instances (`uid == 0`) and frees buffers (`FREE_BUFFER`), triggering **87 uncached `GRAPH_COMPUTE` uploads (`4.25 MB` graph serialization + `175` `SUPPORTS_OP` round-trips)**, **~105 micro-RPCs/step**, and **`2× 993 KB = 1.99 MB` of `248K`-vocab FP32 logits pulled across `RPC2`'s PCIe-switch USB link on every step**.
+   - Simultaneously, 2-token verify doubles dense `MUL_MAT` time (`19.64 → 31.65 ms` on `RPC0`, `15.03 → 24.98 ms` on `RPC1`) and activates `10.3–11.4` distinct MoE experts instead of `8.0` (`2× gemv`), making a 2-token MTP step cost **`2.15×`** a 1-token step for only `1.68–1.80×` accepted tokens. Disabling `draft-mtp` immediately boosted decode by **+19.8%** (`7.84 → 9.39 tok/s`), boosted short prefill by **+147.7%** (`9.19 → 22.76 tok/s`), and freed **`590 MiB`** of unused `blk.40` (`nextn`) weights on `RPC2`.
+
+### 14.2 Stage 2 — MoE Expert, Thread-Barrier & 40-Layer Profiler (`GGML_MOE_PROFILE=1`)
+
+Instrumenting `repack.cpp::forward_mul_mat_id` and `ggml-cpu.c::ggml_graph_compute_thread` across all 40 layers (`blk.0 .. blk.39` + `output.weight` head) revealed three critical microarchitectural behaviors:
+
+1. **MoE `MUL_MAT_ID` Internal Phase Efficiency (`0.00` Fallbacks)**:
+   - Across `120` `MUL_MAT_ID` calls/token (`3` MoE matrices × `40` layers, `8.00` active experts out of `256`), **100% hit the KleidiAI/`I8MM` repacked fastpath** (`fallback = 0.00`).
+   - Per-phone MoE breakdown per token (`RPC0` 15 layers / `RPC1` 13 layers / `RPC2` 12 layers):
+     - Block-parallel `src1` quantization (`quant_ms`): **`0.011–0.026 ms`** (`< 0.5%` of MoE time!)
+     - Expert routing + `ggml_barrier` (`route_bar_ms`): **`0.071–0.112 ms`** (`1.5%` of MoE time)
+     - Dynamic work-stealing expert `GEMV` (`gemv_ms`): **`4.50–5.15 ms`** (`98.0%` pure weight streaming compute — **`~0.285 ms` per `Q5_K` layer** and **`~0.345 ms` per `Q6_K` layer**!)
+2. **Per-Thread Work vs. `ggml_barrier` Spin-Wait (`T0..T5`)**:
+   - In pure 1-token decode, thread barrier spin-wait accounts for **`9.6%–15.1%` (`2.96–4.38 ms`)** on `RPC0`, **`10.4%–19.7%` (`2.73–4.83 ms`)** on `RPC1` (where the two `4.47 GHz` Oryon-L Prime cores `T4, T5` finish compute in `19.7 ms` vs `22.3–23.5 ms` on the `3.53 GHz` Oryon-M cores), and **`4.4%–8.1%` (`1.30–2.40 ms`)** on `RPC2`. (Under `draft-mtp`, staggered wakeup across 2-token batches inflated barrier stall to **`30.1%–35.8%`**.)
+3. **Smoking Gun #1 — Inter-Token C-State / DVFS Frequency Collapse on the First 3–4 Layers of Every Phone**:
+   - Once warmed up mid-graph, steady-state layers take **`1.32 ms/layer`** (`blk.8..14`, `Q5_K`), **`1.45 ms/layer`** (`blk.24..27`, `Q6_K`), and **`1.34 ms/layer`** (`blk.33..39`, `Q6_K`).
+   - However, the **first layers executed right after each phone's ~78 ms inter-token wait** suffered a **3×–4.8× latency spike** while Android `walt`/`schedutil` and LPDDR5X `bwmon` ramped back up from `1.017 GHz` idle clocks (`poll=50` only spun for `~3.8 ms` before `futex` sleep!):
+     - `RPC0`: `blk.0 = 3.41 ms`, `blk.1 = 6.32 ms`, `blk.2 = 2.08 ms`, `blk.3 = 1.84 ms` (vs `1.32 ms` steady → **`+8.25 ms` lost/tok**)
+     - `RPC1`: `blk.15 = 5.09 ms`, `blk.16 = 2.82 ms`, `blk.17 = 2.22 ms`, `blk.18 = 2.06 ms` (vs `1.45 ms` steady → **`+6.27 ms` lost/tok**)
+     - `RPC2`: `blk.28 = 5.97 ms`, `blk.29 = 2.12 ms`, `blk.30 = 1.76 ms` (vs `1.34 ms` steady → **`+5.80 ms` lost/tok**)
+     - **Total DVFS/Wakeup Penalty**: **`+20.32 ms / token` (`23%` of total phone compute!)**.
+4. **Smoking Gun #2 — `RPC2` Tail Imbalance (`output.weight` + PCIe-Switch Logits Transfer)**:
+   - `head` (`output.weight`, dense `248,320 × 2,048` vocab projection = `~415 MiB` read every token) takes **`7.66 ms`** on `RPC2` (equivalent to **5.7 full MoE Transformer layers**), plus **`13.04 ms`** to send `993 KB` of FP32 logits across the PCIe-switch USB link — leaving `RPC2` at **`45.29 ms/tok`** while native-USB3.2 `RPC1` spent only **`28.09 ms/tok`**.
+
+### 14.3 Stage 3 — Topology-Aware Layer Placement Optimizer (`3× SM8750`)
+
+Benchmarking 8 candidate placements (`temperature=0`, zero profiling overhead, 2 deterministic mixed C++20 + kernel-engineering prompts × 140 tokens each, **0 host CPU layers** verified on all runs):
+
+| Placement Configuration | Layer Split (`RPC0 / RPC1 / RPC2`) | MTP | Avg Decode (`tg`) | Mixed / Tech `tg` | Avg Prefill (`pp100`) | Free `MemAvailable` (`RPC0 / RPC1 / RPC2`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `baseline_mtp_on_fit_3800_3800_3800` | `15 / 13 / 12 + blk.40 + head` | ON | `7.84 tok/s` | `7.86` / `7.82` | `9.19 tok/s` | `4296 / 4514 / 3667 MiB` |
+| `mtp_on_fit_native_2700_2500_4700` | Asymmetric `fit` | ON | `8.01 tok/s` | `7.89` / `8.13` | `7.44 tok/s` | `4402 / 4657 / 3681 MiB` |
+| `no_mtp_fit_3800_3800_3800` | `15 / 13 / 12 + head` | OFF | `9.39 tok/s` | `9.34` / `9.43` | **`22.76 tok/s`** | `4451 / 4661 / 4545 MiB` |
+| `no_mtp_fit_native_2500_2300_5100` | Asymmetric `fit` | OFF | `9.36 tok/s` | **`9.52`** / `9.21` | `18.94 tok/s` | `4463 / 4647 / 4557 MiB` |
+| **`no_mtp_split_15_15_10` (Winner)** | **`15 / 15 / 10 + head`** | **OFF** | **`9.44 tok/s`** (`9.61` `tg_3s`) | **`9.50` / `9.39`** | `17.55 tok/s` | **`3899 / 2809 / 7099 MiB`** |
+| `no_mtp_split_16_15_9` | `16 / 15 / 9 + head` | OFF | `9.30 tok/s` | `9.38` / `9.21` | `18.46 tok/s` | `3332 / 2798 / 7735 MiB` |
+| `no_mtp_split_16_16_8` | `16 / 16 / 8 + head` | OFF | `9.31 tok/s` | `9.41` / `9.20` | `16.80 tok/s` | `3343 / 2199 / 8326 MiB` |
+
+Shifting 2 `Q6_K` layers from `RPC2` (`12 → 10` layers + `output.weight` head) onto underloaded native-USB3.2 `RPC1` (`13 → 15` layers, matching `RPC0`'s `15` layers) equalizes per-phone compute across the 3 nodes while leaving `2.4–7.1 GiB` free physical RAM per phone even at `128K` context.
+
+### 14.4 Stage 4 — Threadpool Polling, Active Spin-Window (`GGML_RPC_SPIN_MS`) & Oryon CPU Scheduling
+
+To eliminate the `+20.32 ms/token` inter-token C-state/DVFS ramp penalty discovered in Stage 2 without burning idle battery power, we added `GGML_RPC_SPIN_MS` in `ggml_graph_compute_poll_for_work()`: worker threads keep polling via ARM `yield` (`ggml_thread_cpu_relax()`) for up to `SPIN_MS` (`110 ms`, bridging the `~75 ms` 2-peer pipeline window) after each completed subgraph, then drop cleanly into `pthread_cond_wait` (`0.0%` CPU, `1017 MHz` idle clocks) `110 ms` after generation ends.
+
+Sweeping 10 threadpool configurations on the winning `15,15,10` placement (`64K` ctx):
+
+| Threadpool Configuration | Threads (`-t`) | `GGML_RPC_POLL` | `GGML_RPC_SPIN_MS` | `GGML_RPC_CPUMASK` | Avg Decode (`tg`) | Mixed / Tech `tg` | Post-Run SoC Temp (`RPC0/1/2`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `t6_poll0_spin0_off` | `6` | `0` | `0 ms` | `off` | `8.60 tok/s` | `8.63` / `8.56` | `51°C / 37°C / 39°C` |
+| `t6_poll100_spin0_off` | `6` | `100` (~7.5 ms) | `0 ms` | `off` | `9.03 tok/s` | `9.10` / `8.97` | `48°C / 40°C / 42°C` |
+| `t6_poll50_spin0_auto_strict` | `6` | `50` (~3.8 ms) | `0 ms` | `auto` + `strict=1,prio=1` | `8.94 tok/s` | `8.94` / `8.94` | `47°C / 41°C / 44°C` |
+| `t6_poll50_spin0_off` (Stage 3 base) | `6` | `50` (~3.8 ms) | `0 ms` | `off` | `9.53 tok/s` | `9.50` / `9.56` | `50°C / 38°C / 41°C` |
+| `t7_poll50_spin0_mask0xfe` | `7` | `50` | `0 ms` | `0xfe` (`cpu1..7`) | `5.08 tok/s` | `4.93` / `5.22` | `49°C / 41°C / 43°C` (`core_ctl` stall) |
+| `t8_poll50_spin0_off` | `8` | `50` | `0 ms` | `off` (`cpu0..7`) | `6.34 tok/s` | `5.82` / `6.85` | `46°C / 42°C / 43°C` (`core_ctl` stall) |
+| `t8_poll50_spin110_off` | `8` | `50` | **`110 ms`** | `off` (`cpu0..7`) | `9.80 tok/s` | `9.69` / `9.91` | `59°C / 45°C / 46°C` (RNDIS IRQ contention) |
+| `t6_poll50_spin110_off` | `6` | `50` | **`110 ms`** | `off` | `10.16 tok/s` | `10.36` / `9.97` | `56°C / 45°C / 46°C` |
+| `t7_poll50_spin110_mask0xfe` | `7` | `50` | **`110 ms`** | `0xfe` (`cpu1..7`) | `10.40 tok/s` | `10.57` / `10.23` | `58°C / 44°C / 47°C` |
+| **`t6_poll50_spin110_auto_mask` (Winner)** | **`6`** | **`50`** | **`110 ms`** | **`auto` (`0xfc` = `cpu2..7`)** | **`10.43 tok/s`** | **`10.60` / `10.26`** | **`56°C / 46°C / 45°C`** |
+
+**Why `-t 6` + `SPIN_MS=110` + `CPUMASK=auto` (`0xfc`) Wins (+33.0% Over `7.84 tok/s` Baseline)**:
+- Keeping the 6 worker threads warm across the `~75 ms` inter-phone gap prevents both Android `schedutil` frequency collapse and Qualcomm `core_ctl` big-core parking (`t7` jumped **`5.08 → 10.40 tok/s` (+104.7%)** once `SPIN_MS=110` prevented `core_ctl` parking!).
+- Binding the 6 compute threads to `cpu2..7` (`4× 3.53 GHz Oryon-M + 2× 4.47 GHz Oryon-L`) dedicates `cpu0..1` (`2× 3.53 GHz`) exclusively to **USB RNDIS softirqs and `ggml-rpc-server` TCP socket I/O**, beating `-t 8` (`9.80 tok/s`, `59°C`) while running `3°C` cooler (`56°C`).
+
+### 14.5 Stage 5 — Full-Cluster Production End-to-End Regression (`1,536` Continuous Tokens @ `128K` + Vision)
+
+Deploying the winning defaults into [`scripts/cluster.sh`](../scripts/cluster.sh) (`tensor-split = 15,15,10`, `GGML_RPC_SPIN_MS=110` on Pool 1, `GGML_RPC_CPUMASK=auto` on 8-big-core `SM8750`/`MT6991Z`, profiling disabled `0` overhead, **all 4 resident models loaded simultaneously** at `131,072` context + `mmproj-F16.gguf` Vision encoder, **0 host CPU layers**):
+
+| Continuous Turn (`:11434` Production Proxy) | Generated Tokens | Sustained Decode (`tg`) | SoC Temperatures (`RPC0 / RPC1 / RPC2`) | Free `MemAvailable` (`RPC0 / RPC1 / RPC2`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Turn 1** (Linux Kernel & USB RNDIS C Guide) | `512` | **`9.85 tok/s`** | `55°C / 44°C / 45°C` | `2,535 / 2,431 / 6,766 MiB` |
+| **Turn 2** (Heterogeneous Work-Stealing Python) | `512` (`1,024` cum.) | **`9.70 tok/s`** | `58°C / 45°C / 47°C` | `2,528 / 2,399 / 6,737 MiB` |
+| **Turn 3** (ARMv9.2 KleidiAI I8MM Quant Analysis) | `512` (`1,536` cum.) | **`9.21 tok/s`** | `56°C / 45°C / 47°C` | `2,491 / 2,418 / 6,729 MiB` |
+| **1,536-Token Continuous Total (`PASS > 8.0`)** | **`1,536 tokens`** | **`9.60 tok/s` sustained** | **Stabilized `56°C / 45°C / 47°C` (no throttle)** | **`2.4–6.6 GiB` free per phone** |

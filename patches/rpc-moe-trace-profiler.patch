@@ -1,0 +1,807 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index cc4b49d..47057a1 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -209,6 +209,214 @@ typedef pthread_t ggml_thread_t;
+ #define GGML_THREADPOOL_N_THREADS_MASK (0xffffU)
+ #define GGML_THREADPOOL_N_THREADS_BITS (16)
+ 
++// ============================================================================
++// ALLM MoE Expert / Thread-Barrier / Layer Profiler & Active Spin-Window
++// Zero overhead unless GGML_MOE_PROFILE=1 or GGML_RPC_SPIN_MS>0 is set.
++// ============================================================================
++static inline uint64_t ggml_allm_now_ns(void) {
++#if !defined(_WIN32)
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
++#else
++    return 0;
++#endif
++}
++
++static uint64_t g_ggml_tp_last_done_ns = 0;
++
++static inline uint64_t ggml_rpc_spin_ns(void) {
++    static int64_t cached_ns = -1;
++    if (cached_ns < 0) {
++        const char * env = getenv("GGML_RPC_SPIN_MS");
++        int ms = env ? atoi(env) : 0;
++        if (ms < 0) ms = 0;
++        if (ms > 500) ms = 500;
++        cached_ns = (int64_t) ms * 1000000LL;
++    }
++    return (uint64_t) cached_ns;
++}
++
++int ggml_moe_prof_is_enabled(void);
++void ggml_moe_prof_record_phases(uint64_t quant_ns, uint64_t route_bar_ns, uint64_t gemv_ns, int32_t n_active, int is_fallback);
++
++int ggml_moe_prof_is_enabled(void) {
++    static int cached = -1;
++    if (cached < 0) {
++        const char * env = getenv("GGML_MOE_PROFILE");
++        cached = (env && atoi(env) > 0) ? 1 : 0;
++    }
++    return cached;
++}
++
++static int ggml_moe_prof_every(void) {
++    static int cached = -1;
++    if (cached < 0) {
++        const char * env = getenv("GGML_MOE_PROFILE_EVERY");
++        int v = env ? atoi(env) : 40;
++        cached = (v > 0) ? v : 40;
++    }
++    return cached;
++}
++
++#define GGML_MOE_PROF_MAX_THR    16
++#define GGML_MOE_PROF_MAX_LAYERS 66 // 0..63 = blk.L, 64 = nextn (MTP), 65 = embd/head/other
++
++struct GGML_CACHE_ALIGN ggml_moe_prof_thr_slot {
++    uint64_t work_ns;
++    uint64_t bar_ns;
++    uint64_t pad[6];
++};
++
++static struct {
++    uint64_t graphs;
++    uint64_t nodes_exec;
++    uint64_t moe_calls;
++    uint64_t moe_fallback_calls;
++    uint64_t moe_active_sum;
++    uint64_t moe_quant_ns;
++    uint64_t moe_route_bar_ns;
++    uint64_t moe_gemv_ns;
++    uint64_t op_ns[GGML_OP_COUNT];
++    uint64_t op_cnt[GGML_OP_COUNT];
++    uint64_t layer_tot_ns[GGML_MOE_PROF_MAX_LAYERS];
++    uint64_t layer_moe_ns[GGML_MOE_PROF_MAX_LAYERS];
++    uint64_t layer_mm_ns[GGML_MOE_PROF_MAX_LAYERS];
++    uint64_t layer_oth_ns[GGML_MOE_PROF_MAX_LAYERS];
++    int      layer_moe_qtype[GGML_MOE_PROF_MAX_LAYERS];
++    struct ggml_moe_prof_thr_slot thr[GGML_MOE_PROF_MAX_THR];
++} g_moe_prof;
++
++void ggml_moe_prof_record_phases(uint64_t quant_ns, uint64_t route_bar_ns, uint64_t gemv_ns, int32_t n_active, int is_fallback) {
++    g_moe_prof.moe_calls++;
++    if (is_fallback) {
++        g_moe_prof.moe_fallback_calls++;
++    }
++    g_moe_prof.moe_active_sum   += (uint64_t) (n_active > 0 ? n_active : 0);
++    g_moe_prof.moe_quant_ns     += quant_ns;
++    g_moe_prof.moe_route_bar_ns += route_bar_ns;
++    g_moe_prof.moe_gemv_ns      += gemv_ns;
++}
++
++static int ggml_moe_prof_parse_name_layer(const char * name) {
++    if (!name || !name[0]) return -1;
++    if (strncmp(name, "blk.", 4) == 0) {
++        int l = atoi(name + 4);
++        if (l >= 0 && l < 64) return l;
++    }
++    if (strncmp(name, "nextn.", 6) == 0) {
++        return 64;
++    }
++    if (strncmp(name, "output", 6) == 0 || strncmp(name, "token_embd", 10) == 0) {
++        return 65;
++    }
++    const char * dash = strrchr(name, '-');
++    if (dash && dash[1] >= '0' && dash[1] <= '9') {
++        char * endp = NULL;
++        long l = strtol(dash + 1, &endp, 10);
++        if (endp && *endp == '\0' && l >= 0 && l < 64) {
++            return (int) l;
++        }
++    }
++    return -1;
++}
++
++static int ggml_moe_prof_classify_node(const struct ggml_tensor * node, int prev_layer) {
++    int l = -1;
++    for (int s = 0; s < 3 && l < 0; ++s) {
++        if (node->src[s]) {
++            l = ggml_moe_prof_parse_name_layer(node->src[s]->name);
++        }
++    }
++    if (l < 0) {
++        l = ggml_moe_prof_parse_name_layer(node->name);
++    }
++    if (l < 0) {
++        l = (prev_layer >= 0 && prev_layer < GGML_MOE_PROF_MAX_LAYERS) ? prev_layer : 65;
++    }
++    return l;
++}
++
++static void ggml_moe_prof_reset(int nth) {
++    g_moe_prof.graphs = 0;
++    g_moe_prof.nodes_exec = 0;
++    g_moe_prof.moe_calls = 0;
++    g_moe_prof.moe_fallback_calls = 0;
++    g_moe_prof.moe_active_sum = 0;
++    g_moe_prof.moe_quant_ns = 0;
++    g_moe_prof.moe_route_bar_ns = 0;
++    g_moe_prof.moe_gemv_ns = 0;
++    memset(g_moe_prof.op_ns, 0, sizeof(g_moe_prof.op_ns));
++    memset(g_moe_prof.op_cnt, 0, sizeof(g_moe_prof.op_cnt));
++    memset(g_moe_prof.layer_tot_ns, 0, sizeof(g_moe_prof.layer_tot_ns));
++    memset(g_moe_prof.layer_moe_ns, 0, sizeof(g_moe_prof.layer_moe_ns));
++    memset(g_moe_prof.layer_mm_ns, 0, sizeof(g_moe_prof.layer_mm_ns));
++    memset(g_moe_prof.layer_oth_ns, 0, sizeof(g_moe_prof.layer_oth_ns));
++    for (int i = 0; i < GGML_MOE_PROF_MAX_LAYERS; ++i) {
++        g_moe_prof.layer_moe_qtype[i] = -1;
++    }
++    const int lim = nth < GGML_MOE_PROF_MAX_THR ? nth : GGML_MOE_PROF_MAX_THR;
++    for (int i = 0; i < lim; ++i) {
++        g_moe_prof.thr[i].work_ns = 0;
++        g_moe_prof.thr[i].bar_ns  = 0;
++    }
++}
++
++static void ggml_moe_prof_dump(const char * phase, int nth) {
++    if (g_moe_prof.graphs == 0) return;
++    const double g = (double) g_moe_prof.graphs;
++    fprintf(stderr, "[MOE-PROF] {\"phase\":\"%s\",\"graphs\":%" PRIu64 ",\"nth\":%d,\"nodes_per_graph\":%.1f",
++            phase, g_moe_prof.graphs, nth, (double) g_moe_prof.nodes_exec / g);
++    fprintf(stderr, ",\"moe\":{\"calls_per_g\":%.2f,\"fallback_per_g\":%.2f,\"avg_active\":%.2f,\"quant_ms\":%.3f,\"route_bar_ms\":%.3f,\"gemv_ms\":%.3f}",
++            (double) g_moe_prof.moe_calls / g,
++            (double) g_moe_prof.moe_fallback_calls / g,
++            g_moe_prof.moe_calls ? (double) g_moe_prof.moe_active_sum / (double) g_moe_prof.moe_calls : 0.0,
++            (double) g_moe_prof.moe_quant_ns / (g * 1e6),
++            (double) g_moe_prof.moe_route_bar_ns / (g * 1e6),
++            (double) g_moe_prof.moe_gemv_ns / (g * 1e6));
++
++    fprintf(stderr, ",\"threads\":[");
++    const int lim = nth < GGML_MOE_PROF_MAX_THR ? nth : GGML_MOE_PROF_MAX_THR;
++    for (int t = 0; t < lim; ++t) {
++        fprintf(stderr, "%s{\"ith\":%d,\"work_ms\":%.3f,\"bar_ms\":%.3f}",
++                t ? "," : "", t,
++                (double) g_moe_prof.thr[t].work_ns / (g * 1e6),
++                (double) g_moe_prof.thr[t].bar_ns / (g * 1e6));
++    }
++    fprintf(stderr, "],\"ops\":{");
++    int first_op = 1;
++    for (int op = 0; op < GGML_OP_COUNT; ++op) {
++        if (g_moe_prof.op_cnt[op] == 0) continue;
++        fprintf(stderr, "%s\"%s\":{\"n\":%.1f,\"ms\":%.3f}",
++                first_op ? "" : ",",
++                ggml_op_name((enum ggml_op) op),
++                (double) g_moe_prof.op_cnt[op] / g,
++                (double) g_moe_prof.op_ns[op] / (g * 1e6));
++        first_op = 0;
++    }
++    fprintf(stderr, "},\"layers\":[");
++    int first_l = 1;
++    for (int l = 0; l < GGML_MOE_PROF_MAX_LAYERS; ++l) {
++        if (g_moe_prof.layer_tot_ns[l] == 0) continue;
++        const int qt = g_moe_prof.layer_moe_qtype[l];
++        const char * qname = (qt >= 0 && qt < GGML_TYPE_COUNT) ? ggml_type_name((enum ggml_type) qt) : "none";
++        char lname[16];
++        if (l < 64) snprintf(lname, sizeof(lname), "blk.%d", l);
++        else if (l == 64) snprintf(lname, sizeof(lname), "nextn");
++        else snprintf(lname, sizeof(lname), "head");
++        fprintf(stderr, "%s{\"layer\":\"%s\",\"tot_ms\":%.3f,\"moe_ms\":%.3f,\"mm_ms\":%.3f,\"oth_ms\":%.3f,\"moe_type\":\"%s\"}",
++                first_l ? "" : ",", lname,
++                (double) g_moe_prof.layer_tot_ns[l] / (g * 1e6),
++                (double) g_moe_prof.layer_moe_ns[l] / (g * 1e6),
++                (double) g_moe_prof.layer_mm_ns[l] / (g * 1e6),
++                (double) g_moe_prof.layer_oth_ns[l] / (g * 1e6),
++                qname);
++        first_l = 0;
++    }
++    fprintf(stderr, "]}\n");
++    fflush(stderr);
++}
++
+ #if defined(__APPLE__)
+ #include <unistd.h>
+ #include <mach/mach.h>
+@@ -1789,6 +1997,9 @@ static void ggml_compute_forward_mul_mat_id(
+ 
+     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
+ 
++    const bool moe_fb_prof = (ith == 0) && (ne12 <= 4) && (ggml_moe_prof_is_enabled() != 0);
++    const uint64_t fb_t0 = moe_fb_prof ? ggml_allm_now_ns() : 0;
++
+     if (src1->type != vec_dot_type) {
+         char * wdata = params->wdata;
+ 
+@@ -1830,6 +2041,8 @@ static void ggml_compute_forward_mul_mat_id(
+ #endif
+     }
+ 
++    const uint64_t fb_t1 = moe_fb_prof ? ggml_allm_now_ns() : 0;
++
+     if (ith == 0) {
+         // initialize matrix_row_counts
+         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
+@@ -1860,12 +2073,16 @@ static void ggml_compute_forward_mul_mat_id(
+ 
+     ggml_barrier(params->threadpool);
+ 
++    const uint64_t fb_t2 = moe_fb_prof ? ggml_allm_now_ns() : 0;
++    int32_t fb_active = 0;
++
+     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+         const int64_t cne1 = matrix_row_counts[cur_a];
+ 
+         if (cne1 == 0) {
+             continue;
+         }
++        fb_active++;
+ 
+         // tiled takes over if profitable for this expert (see tiled.h)
+         if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+@@ -1926,6 +2143,11 @@ static void ggml_compute_forward_mul_mat_id(
+         }
+     }
+ 
++    if (moe_fb_prof) {
++        const uint64_t fb_t3 = ggml_allm_now_ns();
++        ggml_moe_prof_record_phases(fb_t1 - fb_t0, fb_t2 - fb_t1, fb_t3 - fb_t2, fb_active, 1);
++    }
++
+     ggml_compute_forward_mul_mat_id_scale(params, dst);
+ }
+ 
+@@ -3328,6 +3550,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++    const int moe_prof_on = ggml_moe_prof_is_enabled();
++    int cur_layer = -1;
++    int64_t max_tok_batch = 1;
++
++    if (moe_prof_on && state->ith == 0 && g_moe_prof.graphs == 0 && g_moe_prof.nodes_exec == 0) {
++        for (int i = 0; i < GGML_MOE_PROF_MAX_LAYERS; ++i) {
++            g_moe_prof.layer_moe_qtype[i] = -1;
++        }
++    }
++
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+@@ -3340,6 +3572,25 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+             continue;
+         }
+ 
++        const enum ggml_op orig_op = node->op;
++        if (moe_prof_on && state->ith == 0) {
++            cur_layer = ggml_moe_prof_classify_node(node, cur_layer);
++            int64_t tok_n = 0;
++            if (orig_op == GGML_OP_MUL_MAT_ID) {
++                tok_n = node->ne[2];
++                if (cur_layer >= 0 && cur_layer < GGML_MOE_PROF_MAX_LAYERS && node->src[0]) {
++                    g_moe_prof.layer_moe_qtype[cur_layer] = (int) node->src[0]->type;
++                }
++            } else if (orig_op == GGML_OP_MUL_MAT && node->ne[2] == 1 && node->ne[3] == 1) {
++                tok_n = node->ne[1];
++            }
++            if (tok_n > max_tok_batch) {
++                max_tok_batch = tok_n;
++            }
++        }
++
++        const uint64_t t_node0 = (moe_prof_on && state->ith < GGML_MOE_PROF_MAX_THR) ? ggml_allm_now_ns() : 0;
++
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+@@ -3349,6 +3600,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+             ggml_compute_forward(&params, node);
+         }
+ 
++        const uint64_t t_node1 = (moe_prof_on && state->ith < GGML_MOE_PROF_MAX_THR) ? ggml_allm_now_ns() : 0;
++
+         if (state->ith == 0 && cplan->abort_callback &&
+                 cplan->abort_callback(cplan->abort_callback_data)) {
+             atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
+@@ -3358,6 +3611,28 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+         if (node_n + 1 < cgraph->n_nodes) {
+             ggml_barrier(state->threadpool);
+         }
++
++        if (moe_prof_on && state->ith < GGML_MOE_PROF_MAX_THR) {
++            const uint64_t t_node2 = ggml_allm_now_ns();
++            g_moe_prof.thr[state->ith].work_ns += (t_node1 - t_node0);
++            g_moe_prof.thr[state->ith].bar_ns  += (t_node2 - t_node1);
++            if (state->ith == 0) {
++                const uint64_t dt = t_node2 - t_node0;
++                g_moe_prof.nodes_exec++;
++                g_moe_prof.op_cnt[orig_op]++;
++                g_moe_prof.op_ns[orig_op] += dt;
++                if (cur_layer >= 0 && cur_layer < GGML_MOE_PROF_MAX_LAYERS) {
++                    g_moe_prof.layer_tot_ns[cur_layer] += dt;
++                    if (orig_op == GGML_OP_MUL_MAT_ID) {
++                        g_moe_prof.layer_moe_ns[cur_layer] += dt;
++                    } else if (orig_op == GGML_OP_MUL_MAT) {
++                        g_moe_prof.layer_mm_ns[cur_layer]  += dt;
++                    } else {
++                        g_moe_prof.layer_oth_ns[cur_layer] += dt;
++                    }
++                }
++            }
++        }
+     }
+ 
+ #ifdef GGML_USE_OPENMP
+@@ -3368,6 +3643,26 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+ 
+     ggml_barrier(state->threadpool);
+ 
++    if (state->ith == 0) {
++        if (ggml_rpc_spin_ns() > 0) {
++#if defined(__clang__) || defined(__GNUC__)
++            __atomic_store_n(&g_ggml_tp_last_done_ns, ggml_allm_now_ns(), __ATOMIC_RELAXED);
++#else
++            g_ggml_tp_last_done_ns = ggml_allm_now_ns();
++#endif
++        }
++        if (moe_prof_on) {
++            g_moe_prof.graphs++;
++            if (max_tok_batch > 8) {
++                ggml_moe_prof_dump("prefill", params.nth);
++                ggml_moe_prof_reset(params.nth);
++            } else if ((int) g_moe_prof.graphs >= ggml_moe_prof_every()) {
++                ggml_moe_prof_dump("decode", params.nth);
++                ggml_moe_prof_reset(params.nth);
++            }
++        }
++    }
++
+ #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
+ #endif
+@@ -3419,6 +3714,30 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state *
+         ggml_thread_cpu_relax();
+     }
+ 
++    if (!state->pending) {
++        const uint64_t spin_ns = ggml_rpc_spin_ns();
++        if (spin_ns > 0) {
++#if defined(__clang__) || defined(__GNUC__)
++            const uint64_t last_done = __atomic_load_n(&g_ggml_tp_last_done_ns, __ATOMIC_RELAXED);
++#else
++            const uint64_t last_done = g_ggml_tp_last_done_ns;
++#endif
++            if (last_done != 0) {
++                while (!ggml_graph_compute_thread_ready(state)) {
++                    for (int k = 0; k < 2048 && !ggml_graph_compute_thread_ready(state); ++k) {
++                        ggml_thread_cpu_relax();
++                    }
++                    if (state->pending || threadpool->stop || threadpool->pause) {
++                        break;
++                    }
++                    if (ggml_allm_now_ns() - last_done >= spin_ns) {
++                        break;
++                    }
++                }
++            }
++        }
++    }
++
+     return state->pending;
+ }
+ 
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index a002f2d..b760ddd 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -16,6 +16,10 @@
+ #include <cassert>
+ #include <cstdio>  // for GGML_ASSERT
+ #include <algorithm>
++#include <chrono>
++
++extern "C" int  ggml_moe_prof_is_enabled(void);
++extern "C" void ggml_moe_prof_record_phases(uint64_t quant_ns, uint64_t route_bar_ns, uint64_t gemv_ns, int32_t n_active, int is_fallback);
+ 
+ #include "repack.h"
+ 
+@@ -4842,6 +4846,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+         int32_t * active_experts = p_n_active + 1;
+         char    * gemm_scratch   = wdata + off_scratch;
+ 
++        const bool moe_prof = (ith == 0) && (ne12 <= 4) && (ggml_moe_prof_is_enabled() != 0);
++        const auto mp_t0 = moe_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++
+         // src1: float32 => param type (parallelize across ne10 blocks during single-token decode / small batches!)
+         const int64_t total_src1_rows = ne11 * ne12;
+         if (total_src1_rows >= (int64_t) nth * 2) {
+@@ -4872,6 +4879,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+             }
+         }
+ 
++        const auto mp_t1 = moe_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++
+ #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
+ 
+         if (ith == 0) {
+@@ -4905,6 +4914,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+ 
+         ggml_barrier(params->threadpool);
+ 
++        const auto mp_t2 = moe_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++
+         const int32_t n_active = *p_n_active;
+         if (n_active <= 0) {
+             return;
+@@ -4994,6 +5005,15 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+ 
+             chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+         }
++        if (moe_prof) {
++            const auto mp_t3 = std::chrono::steady_clock::now();
++            ggml_moe_prof_record_phases(
++                (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(mp_t1 - mp_t0).count(),
++                (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(mp_t2 - mp_t1).count(),
++                (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(mp_t3 - mp_t2).count(),
++                n_active,
++                0);
++        }
+ #undef MMID_MATRIX_ROW
+     }
+ 
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 647b208..d76684f 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -573,6 +573,23 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input,
+ 
+ // RPC client-side implementation
+ 
++static inline bool rpc_trace_profile_enabled() {
++    static const bool enabled = []() {
++        const char * env = std::getenv("GGML_RPC_PROFILE");
++        return env != nullptr && std::atoi(env) != 0;
++    }();
++    return enabled;
++}
++
++static inline uint32_t rpc_trace_profile_every() {
++    static const uint32_t every = []() {
++        const char * env = std::getenv("GGML_RPC_PROFILE_EVERY");
++        int v = env ? std::atoi(env) : 48;
++        return v > 0 ? (uint32_t) v : 48U;
++    }();
++    return every;
++}
++
+ // with busy spinning on, the dispatcher still blocks on its queue after this long without commands
+ static constexpr auto RPC_BUSY_SPIN_IDLE_TIME = std::chrono::milliseconds(100);
+ 
+@@ -728,14 +745,15 @@ public:
+ 
+ private:
+     struct rpc_msg {
+-        rpc_cmd                       cmd;
+-        std::shared_ptr<const void>   input;
+-        size_t                        input_size;
+-        void                        * output;
+-        size_t                        output_size;
+-        const void                  * payload      = nullptr;
+-        size_t                        payload_size = 0;
+-        std::promise<void>            completion;
++        rpc_cmd                                   cmd;
++        std::shared_ptr<const void>               input;
++        size_t                                    input_size;
++        void                                    * output;
++        size_t                                    output_size;
++        const void                              * payload      = nullptr;
++        size_t                                    payload_size = 0;
++        std::chrono::steady_clock::time_point     enqueue_ts   = {};
++        std::promise<void>                        completion;
+     };
+     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
+     using rpc_msg_queue = message_queue<rpc_msg_ptr>;
+@@ -752,6 +770,7 @@ private:
+     socket_ptr    sock;
+ 
+     rpc_dispatcher_flags flags = {};
++    uint32_t             ep_index = 0;
+ 
+     std::atomic_uint busy_spin_users = 0;
+     std::atomic_bool running;
+@@ -772,6 +791,9 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
+     msg->output_size = output_size;
+     msg->payload = payload;
+     msg->payload_size = payload_size;
++    if (rpc_trace_profile_enabled()) {
++        msg->enqueue_ts = std::chrono::steady_clock::now();
++    }
+     GGML_ASSERT(queue.push(msg));
+     auto future = msg->completion.get_future();
+     future.wait();
+@@ -784,6 +806,9 @@ void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> in
+     msg->input_size = input_size;
+     msg->output = output;
+     msg->output_size = output_size;
++    if (rpc_trace_profile_enabled()) {
++        msg->enqueue_ts = std::chrono::steady_clock::now();
++    }
+     GGML_ASSERT(queue.push(msg));
+ }
+ 
+@@ -791,6 +816,9 @@ ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
+     rpc_event * ev = new rpc_event;
+     ev->msg = std::make_shared<rpc_msg>();
+     ev->msg->cmd = RPC_CMD_NONE;
++    if (rpc_trace_profile_enabled()) {
++        ev->msg->enqueue_ts = std::chrono::steady_clock::now();
++    }
+     ev->sf = ev->msg->completion.get_future().share();
+     GGML_ASSERT(queue.push(ev->msg));
+     return new ggml_backend_event {
+@@ -813,6 +841,9 @@ void rpc_dispatcher::event_record(ggml_backend_event_t event) {
+     rpc_event * ev = (rpc_event *)event->context;
+     ev->msg = std::make_shared<rpc_msg>();
+     ev->msg->cmd = RPC_CMD_NONE;
++    if (rpc_trace_profile_enabled()) {
++        ev->msg->enqueue_ts = std::chrono::steady_clock::now();
++    }
+     ev->sf = ev->msg->completion.get_future().share();
+     GGML_ASSERT(queue.push(ev->msg));
+ }
+@@ -821,6 +852,9 @@ void rpc_dispatcher::synchronize() {
+     // to ensure all messages are processed, submit dummy message and wait for it to complete
+     auto msg = std::make_shared<rpc_msg>();
+     msg->cmd = RPC_CMD_NONE;
++    if (rpc_trace_profile_enabled()) {
++        msg->enqueue_ts = std::chrono::steady_clock::now();
++    }
+     GGML_ASSERT(queue.push(msg));
+     msg->completion.get_future().wait();
+ }
+@@ -855,6 +889,8 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
+         LOG_ERROR("RPC handshake failed for %s\n", endpoint.c_str());
+         return false;
+     }
++    static std::atomic_uint g_ep_seq{0};
++    ep_index = g_ep_seq.fetch_add(1, std::memory_order_relaxed);
+     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
+     running = true;
+     thread = std::thread(rpc_dispatcher_trampoline, this);
+@@ -866,6 +902,57 @@ void rpc_dispatcher::work() {
+         const char * env = std::getenv("GGML_RPC_HOST_SPIN");
+         return env == nullptr || std::atoi(env) != 0;
+     }();
++    const bool prof = rpc_trace_profile_enabled();
++    const uint32_t prof_every = rpc_trace_profile_every();
++    struct host_prof_state {
++        bool     decode_started = false;
++        uint64_t recompute_hops = 0;
++        uint64_t sync_barriers  = 0;
++        uint64_t sync_queue_ns  = 0;
++        uint64_t calls[RPC_CMD_COUNT]    = {};
++        uint64_t in_bytes[RPC_CMD_COUNT] = {};
++        uint64_t out_bytes[RPC_CMD_COUNT]= {};
++        uint64_t queue_ns[RPC_CMD_COUNT] = {};
++        uint64_t wire_ns[RPC_CMD_COUNT]  = {};
++        std::chrono::steady_clock::time_point win_start = std::chrono::steady_clock::now();
++        void reset() {
++            recompute_hops = 0;
++            sync_barriers  = 0;
++            sync_queue_ns  = 0;
++            memset(calls,     0, sizeof(calls));
++            memset(in_bytes,  0, sizeof(in_bytes));
++            memset(out_bytes, 0, sizeof(out_bytes));
++            memset(queue_ns,  0, sizeof(queue_ns));
++            memset(wire_ns,   0, sizeof(wire_ns));
++            win_start = std::chrono::steady_clock::now();
++        }
++        void dump(const char * tag, uint32_t ep_idx) const {
++            const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - win_start).count();
++            std::string js = "{\"ep\":" + std::to_string(ep_idx) +
++                             ",\"phase\":\"" + std::string(tag) + "\"" +
++                             ",\"hops\":" + std::to_string(recompute_hops) +
++                             ",\"win_ms\":" + std::to_string(win_ms) +
++                             ",\"sync_cnt\":" + std::to_string(sync_barriers) +
++                             ",\"sync_q_us\":" + std::to_string(sync_queue_ns / 1000) +
++                             ",\"cmds\":{";
++            bool first = true;
++            for (int c = 0; c < RPC_CMD_COUNT; ++c) {
++                if (calls[c] == 0) continue;
++                if (!first) js += ",";
++                first = false;
++                js += "\"" + std::string(rpc_cmd_name((enum rpc_cmd) c)) + "\":{" +
++                      "\"n\":" + std::to_string(calls[c]) +
++                      ",\"in_b\":" + std::to_string(in_bytes[c]) +
++                      ",\"out_b\":" + std::to_string(out_bytes[c]) +
++                      ",\"q_us\":" + std::to_string(queue_ns[c] / 1000) +
++                      ",\"wire_us\":" + std::to_string(wire_ns[c] / 1000) + "}";
++            }
++            js += "}}";
++            fprintf(stderr, "[RPC-PROF-HOST] %s\n", js.c_str());
++            fflush(stderr);
++        }
++    } hp;
++
+     auto last_cmd = std::chrono::steady_clock::now();
+     while (running) {
+         rpc_msg_ptr msg_ptr;
+@@ -880,11 +967,20 @@ void rpc_dispatcher::work() {
+         } else if (!queue.pop(&msg_ptr)) {
+             break;
+         }
++        const auto t_deq = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++        const uint64_t q_ns = (prof && msg_ptr->enqueue_ts.time_since_epoch().count() > 0)
++            ? (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_deq - msg_ptr->enqueue_ts).count()
++            : 0ULL;
+         if (msg_ptr->cmd != RPC_CMD_NONE) {
++            if (prof && msg_ptr->cmd == RPC_CMD_GRAPH_RECOMPUTE && !hp.decode_started) {
++                hp.dump("prefill_init", ep_index);
++                hp.reset();
++                hp.decode_started = true;
++            }
+             LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
+                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
+             const bool trace = rpc_log_debug_level() >= 3;
+-            const auto t0 = std::chrono::steady_clock::now();
++            const auto t0 = (trace || prof) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+             if (msg_ptr->output) {
+                 bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
+                 RPC_STATUS_ASSERT(status);
+@@ -892,16 +988,41 @@ void rpc_dispatcher::work() {
+                 bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
+                 RPC_STATUS_ASSERT(status);
+             }
+-            if (trace) {
+-                const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - t0;
+-                LOG_DBG3("[%s] %s done in %.3f ms\n", __func__, rpc_cmd_name(msg_ptr->cmd), elapsed.count());
++            if (trace || prof) {
++                const auto t1 = std::chrono::steady_clock::now();
++                if (trace) {
++                    const std::chrono::duration<double, std::milli> elapsed = t1 - t0;
++                    LOG_DBG3("[%s] %s done in %.3f ms\n", __func__, rpc_cmd_name(msg_ptr->cmd), elapsed.count());
++                }
++                if (prof && msg_ptr->cmd < RPC_CMD_COUNT) {
++                    const int c = (int) msg_ptr->cmd;
++                    hp.calls[c]++;
++                    hp.in_bytes[c]  += msg_ptr->input_size + msg_ptr->payload_size;
++                    hp.out_bytes[c] += msg_ptr->output_size;
++                    hp.queue_ns[c]  += q_ns;
++                    hp.wire_ns[c]   += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
++                    if (msg_ptr->cmd == RPC_CMD_GRAPH_RECOMPUTE) {
++                        hp.recompute_hops++;
++                        if (hp.recompute_hops % prof_every == 0) {
++                            hp.dump("decode", ep_index);
++                            hp.reset();
++                        }
++                    }
++                }
+             }
+         } else {
+             LOG_DBG3("[%s] sync barrier\n", __func__);
++            if (prof) {
++                hp.sync_barriers++;
++                hp.sync_queue_ns += q_ns;
++            }
+         }
+         msg_ptr->completion.set_value();
+         last_cmd = std::chrono::steady_clock::now();
+     }
++    if (prof && hp.recompute_hops > 0) {
++        hp.dump("decode_tail", ep_index);
++    }
+ }
+ 
+ rpc_dispatcher::~rpc_dispatcher() {
+@@ -3291,15 +3412,64 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+     sock->update_caps(req.conn_caps);
+     LOG_DBG("[%s] client connected, transport: %s\n", __func__, sock->transport_name());
+     std::vector<uint8_t> input;
++    const bool prof = rpc_trace_profile_enabled();
++    const uint32_t prof_every = rpc_trace_profile_every();
++    struct srv_prof_state {
++        bool     decode_started = false;
++        uint64_t recompute_hops = 0;
++        uint64_t idle_wait_ns   = 0;
++        uint64_t calls[RPC_CMD_COUNT]   = {};
++        uint64_t exec_ns[RPC_CMD_COUNT] = {};
++        std::chrono::steady_clock::time_point win_start = std::chrono::steady_clock::now();
++        void reset() {
++            recompute_hops = 0;
++            idle_wait_ns   = 0;
++            memset(calls,   0, sizeof(calls));
++            memset(exec_ns, 0, sizeof(exec_ns));
++            win_start = std::chrono::steady_clock::now();
++        }
++        void dump(const char * tag) const {
++            const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - win_start).count();
++            std::string js = "{\"phase\":\"" + std::string(tag) + "\"" +
++                             ",\"hops\":" + std::to_string(recompute_hops) +
++                             ",\"win_ms\":" + std::to_string(win_ms) +
++                             ",\"idle_wait_us\":" + std::to_string(idle_wait_ns / 1000) +
++                             ",\"cmds\":{";
++            bool first = true;
++            for (int c = 0; c < RPC_CMD_COUNT; ++c) {
++                if (calls[c] == 0) continue;
++                if (!first) js += ",";
++                first = false;
++                js += "\"" + std::string(rpc_cmd_name((enum rpc_cmd) c)) + "\":{" +
++                      "\"n\":" + std::to_string(calls[c]) +
++                      ",\"exec_us\":" + std::to_string(exec_ns[c] / 1000) + "}";
++            }
++            js += "}}";
++            fprintf(stderr, "[RPC-PROF-SRV] %s\n", js.c_str());
++            fflush(stderr);
++        }
++    } sp;
++
+     while (true) {
++        const auto t_wait0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+         if (!sock->recv_data(&cmd, 1)) {
+             break;
+         }
++        const auto t_cmd0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+         if (cmd >= RPC_CMD_COUNT) {
+             // fail fast if the command is invalid
+             LOG_ERROR("Unknown command: %d\n", cmd);
+             break;
+         }
++        if (prof) {
++            if (cmd == RPC_CMD_GRAPH_RECOMPUTE && !sp.decode_started) {
++                sp.dump("prefill_init");
++                sp.reset();
++                sp.decode_started = true;
++            } else {
++                sp.idle_wait_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_cmd0 - t_wait0).count();
++            }
++        }
+         LOG_DBG2("[%s] %s\n", __func__, rpc_cmd_name((enum rpc_cmd)cmd));
+         bool ok = false;
+         try {
+@@ -3354,6 +3524,21 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+         if (!ok) {
+             return;
+         }
++        if (prof) {
++            const auto t_cmd1 = std::chrono::steady_clock::now();
++            sp.calls[cmd]++;
++            sp.exec_ns[cmd] += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_cmd1 - t_cmd0).count();
++            if (cmd == RPC_CMD_GRAPH_RECOMPUTE) {
++                sp.recompute_hops++;
++                if (sp.recompute_hops % prof_every == 0) {
++                    sp.dump("decode");
++                    sp.reset();
++                }
++            }
++        }
++    }
++    if (prof && sp.recompute_hops > 0) {
++        sp.dump("decode_tail");
+     }
+ }
+ 
+@@ -3494,6 +3679,10 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
+                     struct ggml_threadpool_params ttp = ggml_threadpool_params_default((int) n_threads);
+                     const char * poll_env = std::getenv("GGML_RPC_POLL");
+                     ttp.poll = poll_env ? (uint32_t) std::clamp(atoi(poll_env), 0, 100) : 50U;
++                    const char * prio_env = std::getenv("GGML_RPC_PRIO");
++                    if (prio_env) {
++                        ttp.prio = (enum ggml_sched_priority) std::clamp(atoi(prio_env), -1, 3);
++                    }
+                     const char * strict_env = std::getenv("GGML_RPC_STRICT_CPU");
+                     ttp.strict_cpu = strict_env && atoi(strict_env) != 0;
+                     std::string cpu_desc = "default";
