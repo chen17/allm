@@ -180,11 +180,18 @@ adb -s <SERIAL> shell "uname -r; dumpsys SurfaceFlinger | grep -i Adreno | head 
 GGML_VK_PERF_LOGGER=1 GGML_VK_PERF_LOGGER_FREQUENCY=10 \
   ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d Vulkan0 -c
 
-# Run 5-stage Micro-RPC Trace, MoE Expert/Layer/Barrier Profiler, Layer Placement, Threadpool & Regression Suite
+# Run 5-stage Micro-RPC Trace, MoE Expert/Layer/Barrier Profiler, Layer Placement, Threadpool, Round-2 A/B & Regression Suite
 python3 /path/to/allm/bench/allm_profiler.py --mode trace --out /tmp/allm_trace.json
 python3 /path/to/allm/bench/allm_profiler.py --mode placement --out /tmp/allm_placement.json
 python3 /path/to/allm/bench/allm_profiler.py --mode threadpool --out /tmp/allm_threadpool.json
+python3 /path/to/allm/bench/allm_profiler.py --mode round2-ab --out /tmp/allm_round2_ab.json
 python3 /path/to/allm/bench/allm_profiler.py --mode regression --max-tokens 512 --out /tmp/allm_regression.json
+
+# Optional: Requantize Qwen4-35B UD-Q4_K_XL (Q5_K/Q6_K/Q8_0, 5.19 BPW) -> pure KleidiAI Q4_0 (4.51 BPW, 13.36 tok/s)
+LD_LIBRARY_PATH=~/llama-rpc/host ~/llama-rpc/host/llama-quantize \
+  --allow-requantize --output-tensor-type q4_0 \
+  ~/llama-rpc/models/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf \
+  ~/llama-rpc/models/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf Q4_0 "$(nproc)"
 
 # Benchmark host vs RPC directly
 LD_LIBRARY_PATH=~/llama-rpc/host ~/llama-rpc/host/llama-bench \

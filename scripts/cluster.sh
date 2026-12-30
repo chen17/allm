@@ -276,15 +276,17 @@ PRE
   if [ -f "$MODELS_DIR/gemma-4-e2b-it/gemma-4-E2B-it-Q4_0.gguf" ] && [ "$n_devs" -ge 6 ]; then
     PRELOAD_TARGETS+=("gemma-4-e2b-it")
   fi
+  local pool1_mtp_cfg=""
+  local default_pool1_split="15,15,10"
+  if [ "${ENABLE_MTP:-0}" = "1" ]; then
+    pool1_mtp_cfg=$'\nspec-type = draft-mtp\nspec-draft-n-max = 1'
+    default_pool1_split="15,15,11"
+  fi
   local pool1_placement_cfg="fit-target = $pool1_fit"
   if [ "$pool1_use_custom_split" = "1" ]; then
     # Stage 3 optimal topology-aware 3x SM8750 placement: 15 layers each on RPC0/RPC1 (Native 20G USB 3.2)
-    # and 10 layers + 248K-vocab output.weight head on RPC2 (PCIe-switch USB), with 0 host CPU layers.
-    pool1_placement_cfg=$'fit = off\nn-gpu-layers = 99\ntensor-split = '"${POOL1_TENSOR_SPLIT:-15,15,10}"
-  fi
-  local pool1_mtp_cfg=""
-  if [ "${ENABLE_MTP:-0}" = "1" ]; then
-    pool1_mtp_cfg=$'\nspec-type = draft-mtp\nspec-draft-n-max = 1'
+    # and 10 layers (+ blk.40 if ENABLE_MTP=1) + 248K-vocab output.weight head on RPC2 (PCIe-switch USB), 0 host CPU layers.
+    pool1_placement_cfg=$'fit = off\nn-gpu-layers = 99\ntensor-split = '"${POOL1_TENSOR_SPLIT:-$default_pool1_split}"
   fi
 
   if [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf" ]; then
@@ -296,7 +298,23 @@ mmproj = $MODELS_DIR/qwen4-35b-tw-ud35-vl/mmproj-F16.gguf
 rpc = $pool1_rpc
 ${pool1_placement_cfg}${pool1_mtp_cfg}
 PRE
-    PRELOAD_TARGETS+=("qwen4-35b-tw-ud35-vl-64k")
+    if [ "${PREFER_35B_Q4_0:-0}" != "1" ] || [ ! -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf" ]; then
+      PRELOAD_TARGETS+=("qwen4-35b-tw-ud35-vl-64k")
+    fi
+  fi
+
+  if [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf" ]; then
+    cat << PRE >> "$PRESET_FILE"
+
+[qwen4-35b-tw-ud35-vl-q4_0]
+model = $MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf
+mmproj = $MODELS_DIR/qwen4-35b-tw-ud35-vl/mmproj-F16.gguf
+rpc = $pool1_rpc
+${pool1_placement_cfg}${pool1_mtp_cfg}
+PRE
+    if [ "${PREFER_35B_Q4_0:-0}" = "1" ]; then
+      PRELOAD_TARGETS+=("qwen4-35b-tw-ud35-vl-q4_0")
+    fi
   fi
 
   if [ -f "$MODELS_DIR/qwen4-35b-tw-dpo-v2.gguf" ]; then
@@ -528,7 +546,7 @@ start_all() {
       fi
     fi
 
-    local rpc_env="ADSP_LIBRARY_PATH=$dev_remote_dir LD_LIBRARY_PATH=$dev_remote_dir HOME=$dev_remote_dir XDG_CACHE_HOME=$dev_remote_dir/cache GGML_HEXAGON_MBUF=${HEXAGON_MBUF:-1024M:1024M:2400M} GGML_RPC_POLL=${RPC_POLL:-50} GGML_RPC_SPIN_MS=$dev_spin_ms GGML_RPC_CPUMASK=$dev_cpumask GGML_RPC_STRICT_CPU=${RPC_STRICT_CPU:-0} GGML_RPC_PRIO=${RPC_PRIO:-0} GGML_RPC_PROFILE=${RPC_PROFILE:-0} GGML_RPC_PROFILE_EVERY=${RPC_PROFILE_EVERY:-40} GGML_MOE_PROFILE=${MOE_PROFILE:-0} GGML_MOE_PROFILE_EVERY=${MOE_PROFILE_EVERY:-40}"
+    local rpc_env="ADSP_LIBRARY_PATH=$dev_remote_dir LD_LIBRARY_PATH=$dev_remote_dir HOME=$dev_remote_dir XDG_CACHE_HOME=$dev_remote_dir/cache GGML_HEXAGON_MBUF=${HEXAGON_MBUF:-1024M:1024M:2400M} GGML_RPC_POLL=${RPC_POLL:-50} GGML_RPC_SPIN_MS=$dev_spin_ms GGML_RPC_SPIN_ADAPTIVE=${RPC_SPIN_ADAPTIVE:-1} GGML_RPC_CPUMASK=$dev_cpumask GGML_RPC_STRICT_CPU=${RPC_STRICT_CPU:-0} GGML_RPC_PRIO=${RPC_PRIO:-0} GGML_RPC_PROFILE=${RPC_PROFILE:-0} GGML_RPC_PROFILE_EVERY=${RPC_PROFILE_EVERY:-40} GGML_MOE_PROFILE=${MOE_PROFILE:-0} GGML_MOE_PROFILE_EVERY=${MOE_PROFILE_EVERY:-40}"
     if [ -n "$rndis_ip" ]; then
       echo "[cluster] Starting RPC ($dev_rpc_device -t $dev_threads, spin=${dev_spin_ms}ms, mask=$dev_cpumask, fit-target=${dev_fit}MiB) on $dev ($model) -> direct USB RNDIS ${rndis_ip}:50052..."
       adb -s "$dev" shell "nohup sh -c 'cd $dev_remote_dir && $rpc_env exec ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d $dev_rpc_device -t $dev_threads -c' </dev/null >$dev_remote_dir/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
@@ -577,6 +595,8 @@ start_all() {
 
   echo "[cluster] Starting llama-server backend on 127.0.0.1:$BACKEND_PORT (preset: $PRESET_FILE, models-max: $eff_models_max)..."
   setsid env LD_LIBRARY_PATH="$HOST_DIR" \
+    GGML_RPC_LOGITS_TOPK="${RPC_LOGITS_TOPK:-1024}" \
+    GGML_RPC_GRAPH_HASH_CACHE="${RPC_GRAPH_HASH_CACHE:-1}" \
     GGML_RPC_PROFILE="${RPC_PROFILE:-0}" \
     GGML_RPC_PROFILE_EVERY="${RPC_PROFILE_EVERY:-40}" \
     "$HOST_DIR/llama-server" \

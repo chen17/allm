@@ -111,11 +111,12 @@ Running [`scripts/optimize-phone.sh`](../scripts/optimize-phone.sh) disabled 42�
 
 ---
 
-## 6. Further Optimization Ideas (Future Work)
+## 6. Further Optimization Ideas (Status & Remaining Roadmap)
 
-1. **Speculative Decoding**: Tested in §7. Built-in MTP with 1 draft token gives +11% and is enabled; larger drafts and a separate 4B draft model were slower.
-2. **Host iGPU (`Radeon 760M` on Phoenix1)**: Installing `mesa-vulkan-drivers` + `libvulkan1` on the AMD host enables zero-latency host iGPU offload for hybrid 80B–120B MoE models.
-3. **Data-Parallel Multi-Instance Mode**: For high concurrency with ≤10 GB models, run independent native `llama-server` instances on each phone (using native Adreno OpenCL + Hexagon HTP0 NPU without RPC) behind a load balancer on port `11434`.
+1. **Speculative Decoding (`draft-mtp`)**: Tested initially in §7 (`+11%` when inter-phone RPC latency was high) and re-profiled in §14–§15 once KleidiAI repack + IOV coalescing + active spin reduced hop latency to `~1 ms` (where uncached MTP subgraphs + 2-token verify overhead made stock `draft-mtp` slower than pure 1-token decode; addressed via canonical content-hash RPC graph caching + Top-K logits compression in §15).
+2. **On-Device Top-K Logits Compression (`RPC_CMD_GET_TENSOR_TOPK`)**: Eliminates the `993 KB/token` (`248,320 × FP32`) `result_output` USB RNDIS transfer from `RPC2` by extracting exact Top-1024 FP32 `(idx, logit)` pairs on-device (`8.2 KB/token`, **121× wire reduction**; implemented and benchmarked in §15).
+3. **`Q4_0` Requantization of `35B` MoE Weights (`Q5_K`/`Q6_K` → `Q4_0`)**: Since Stage 2 `[MOE-PROF]` proved `98%` of MoE `MUL_MAT_ID` time is pure LPDDR5X weight streaming, requantizing `Q5_K`/`Q6_K` experts and `output.weight` to `Q4_0` directly reduces memory bandwidth per token and routes 2D projections into native ARM `CPU_KLEIDIAI` `I8MM` kernels (evaluated in §15).
+4. **Data-Parallel Native Multi-Instance Mode**: For high concurrency with `≤ 2.8–6.5 GiB` models, run independent on-device `llama-server` / RPC instances using Hexagon `HTP0` NPU (`1,312 tok/s` prefill, §13.4) or Adreno `GPUOpenCL` behind the `:11434` ETA load-aware proxy router (§13.1).
 
 ---
 
@@ -139,7 +140,7 @@ Findings:
 - **Only MTP with one draft token helps.** On a MoE model, verifying K draft tokens in one batch touches more distinct experts than decoding 1 token, so verification cost grows with K. Combined with falling acceptance, `n-max ≥ 2` is a net loss.
 - **A separate 4B draft model is much worse**: low acceptance (different fine-tune / architecture) plus the draft itself costs ~65 ms/token on the host CPU.
 - **4B MTP is not available**: `qwen4b-tw-dpo-v2` declares `nextn_predict_layers = 1`, but its MTP tensors were dropped during the fine-tune export (`GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj")`).
-- **Applied**: `cluster.sh` now sets `spec-type = draft-mtp` + `spec-draft-n-max = 1` for the 35B preset only.
+- **Historical status vs. §14–§15 update**: At this pre-repack stage (`6.46 → 7.19 tok/s`), `draft-mtp` (`n-max 1`) was enabled for 35B because it amortized ~65 ms of per-step RPC overhead. Once KleidiAI/`I8MM` repacking (§8), persistent threadpools (§12), scatter-gather `sendmsg` (§13), and `GGML_RPC_SPIN_MS` (§14) cut inter-phone hop latency to `~1 ms`, Stage 1–3 profiling (§14.1, §14.3) showed stock `draft-mtp` became a `-16.5%` regression (`7.84` vs `9.39 tok/s`) due to 2-token verify cost, `GRAPH_COMPUTE` UID invalidation, and `2× 993 KB` logits transfers — so `cluster.sh` now defaults to **`MTP off`** (`ENABLE_MTP=1` to opt in; see §15 for content-hash MTP graph caching + Top-K logits results).
 
 ### 7.2 Tensor parallelism (`-sm tensor`) across phones
 
@@ -441,7 +442,8 @@ Benchmarking 8 candidate placements (`temperature=0`, zero profiling overhead, 2
 | `no_mtp_split_16_15_9` | `16 / 15 / 9 + head` | OFF | `9.30 tok/s` | `9.38` / `9.21` | `18.46 tok/s` | `3332 / 2798 / 7735 MiB` |
 | `no_mtp_split_16_16_8` | `16 / 16 / 8 + head` | OFF | `9.31 tok/s` | `9.41` / `9.20` | `16.80 tok/s` | `3343 / 2199 / 8326 MiB` |
 
-Shifting 2 `Q6_K` layers from `RPC2` (`12 → 10` layers + `output.weight` head) onto underloaded native-USB3.2 `RPC1` (`13 → 15` layers, matching `RPC0`'s `15` layers) equalizes per-phone compute across the 3 nodes while leaving `2.4–7.1 GiB` free physical RAM per phone even at `128K` context.
+Shifting 2 `Q6_K` layers from `RPC2` (`12 → 10` layers + `output.weight` head) onto underloaded native-USB3.2 `RPC1` (`13 → 15` layers, matching `RPC0`'s `15` layers) equalizes per-phone decode compute across the 3 nodes while leaving `2.4–7.1 GiB` free physical RAM per phone even at `128K` context.
+- **Decode vs. Short-Prefill Trade-off**: Note that while disabling MTP raises short-prompt prefill (`pp100`) by **+147.7%** (`9.19 → 22.76 tok/s` on `15/13/12`), shifting 2 `Q6_K` layers onto `RPC1` (`15/15/10`) trades `-22.9%` short-prefill speed (`22.76 → 17.55 tok/s`, still **+91%** faster than the `9.19 tok/s` MTP-on baseline) in exchange for higher steady-state decode (`9.39 → 9.44–9.53 tok/s`), because during compute-bound prefill `output.weight` is evaluated only on the final token (`n_outputs = 1`) rather than all 100 prompt tokens, making `15/15/10` slightly heavier on `RPC1` during `pp` in order to balance `RPC2`'s `7.66 ms` `output.weight` during `tg`.
 
 ### 14.4 Stage 4 — Threadpool Polling, Active Spin-Window (`GGML_RPC_SPIN_MS`) & Oryon CPU Scheduling
 
@@ -476,3 +478,47 @@ Deploying the winning defaults into [`scripts/cluster.sh`](../scripts/cluster.sh
 | **Turn 2** (Heterogeneous Work-Stealing Python) | `512` (`1,024` cum.) | **`9.70 tok/s`** | `58°C / 45°C / 47°C` | `2,528 / 2,399 / 6,737 MiB` |
 | **Turn 3** (ARMv9.2 KleidiAI I8MM Quant Analysis) | `512` (`1,536` cum.) | **`9.21 tok/s`** | `56°C / 45°C / 47°C` | `2,491 / 2,418 / 6,729 MiB` |
 | **1,536-Token Continuous Total (`PASS > 8.0`)** | **`1,536 tokens`** | **`9.60 tok/s` sustained** | **Stabilized `56°C / 45°C / 47°C` (no throttle)** | **`2.4–6.6 GiB` free per phone** |
+
+---
+
+## 15. Closing the Remaining Profile Bottlenecks: On-Device Top-K Logits, Canonical Content-Hash MTP Graph Cache, Dense Work-Stealing / Adaptive Spin & `35B Q4_0` Requantize (`10.31–13.39 tok/s`)
+
+Guided directly by the §14 profiler breakdown, we targeted the four largest remaining bottlenecks in priority order inside [`patches/rpc-moe-trace-profiler.patch`](../patches/rpc-moe-trace-profiler.patch) and [`scripts/cluster.sh`](../scripts/cluster.sh), measuring each step isolatedly (`temperature=0`, SHA256 output verification):
+
+### 15.1 Priority #1 — On-Device Exact Top-K Logits (`RPC_CMD_GET_TENSOR_TOPK`, `993 KB → 8.2 KB/token`)
+- **Problem**: Stage 1 showed `RPC2` transferred `993,280 bytes/token` (`248,320 × FP32` `"result_output"` vocab logits) over its 4-hop PCIe-switch USB RNDIS link (`13.04 ms/token` pure wire latency + server `993 KB` zero-fill/`memcpy`).
+- **Implementation**: Added `RPC_CMD_GET_TENSOR_TOPK` (`GGML_RPC_LOGITS_TOPK=1024` default, `0` = off) transparently inside `libggml-rpc.so` (both `get_tensor` and `get_tensor_async`, zero changes required in `llama-server`). For `result_output` FP32 tensors (`ne[0] >= 16384`), `rpc_server::get_tensor_topk` reads CPU buffers directly in-place (zero `993 KB` copy), filters via a 64-stride quantile cutoff + `std::nth_element` to extract the **mathematically exact Top-1024 IEEE-754 FP32 `(uint32_t idx, float val)` pairs** (`8,200 bytes/row`, **121.1× wire reduction**, single-syscall `recv_iov`), and unpacks on the host `rpc_dispatcher` thread with `fill_val = min_top - 20.0f`.
+- **Measured Isolated Impact (`A0 → A1/A3`)**:
+  - Steady-state 40-token `[RPC-PROF-HOST]` trace on `RPC2`: `GET_TENSOR` (`39.73 MB` / `40` tokens, `45.29 ms/tok` blocking wire) was 100% replaced by **`GET_TENSOR_TOPK` (`328 KB` / `40` tokens = `8.2 KB/tok`, `24.63 ms/tok` blocking wire — `-20.66 ms/tok` / `-45.6%` on `RPC2`!)**.
+  - The 3-phone steady-state 40-token window completed in **`3,327.6 ms` (`83.19 ms/token` = `12.02 tok/s`)**, raising end-to-end HTTP decode from **`10.56 → 10.99 tok/s` (`p1 = 10.87`, `p2 = 11.11 tok/s`)** with **100% bit-identical SHA256 output** (`0ea124b4e16076a6` / `b752f9e6f4c56b04`).
+
+### 15.2 Priority #2 — Canonical Content-Hash MTP Graph Cache + `VIEW`-Agnostic `SUPPORTS_OP` Cache
+- **Root Cause of Uncached MTP Graphs**: In `ggml-backend.cpp:1554`, `ggml_backend_sched_split_graph` calls `ggml_graph_next_uid()` every time a shared `ggml_backend_sched` alternates between `batch=2` (main verify) and `batch=1` (MTP draft), assigning fresh monotonic `uid`s to byte-identical subgraphs; simultaneously, `op_layout_key` hashed `GGML_OP_VIEW`'s dynamic KV byte offset (`op_params[0]`), causing per-token `supports_op_cache` misses.
+- **Implementation**: Added a 64-bit canonical topological + remote-address content hash (`GGML_RPC_GRAPH_HASH_CACHE=1`) in `serialize_graph` / `rpc_dispatcher::graph_compute` (with O(1) `uid_alias` fastpath), selective buffer-scoped eviction in `free_buffer` (`used_buffers`), and `VIEW`/`RESHAPE`-offset-agnostic `supports_op_layout_key`.
+- **Measured Impact on MTP (`MTP_cached_topk`)**:
+  - Steady-state `[RPC-PROF-HOST]` confirmed **`GRAPH_COMPUTE = 0` (`100% GRAPH_RECOMPUTE`)** and **`SUPPORTS_OP = 0`** during MTP decode.
+  - MTP decode jumped from **`7.84 tok/s` → `9.65 tok/s` (`p2 = 10.30 tok/s` at `81.6%` `62/76` acceptance, +23.1% to +31.4% faster MTP, bit-exact SHA256)**.
+  - **Architectural Conclusion (`MTP=off` `10.99 tok/s` vs. Fully-Cached `MTP=on` `9.65 tok/s`)**: Even with 0 uncached RPC graphs and `8.2 KB` Top-K logits, ARM CPU `batch=2` verify (`ne11 = 2 < 4`, so `I8MM` `GEMM` cannot fire) executes `2× GEMV` across all dense projections + `~11` distinct MoE experts (`~1.88×` compute) plus `blk.40` MTP draft (`~0.24×` = `2.12×` total compute) for `1.75–1.82×` accepted tokens (`1.82 / 2.12 = 0.86×` ≈ `9.65 / 10.99 = 0.88×`). Thus **`MTP=off` remains the fastest default (`+13.9%` decode, `+125%` prefill, `-590 MiB` RAM)**, while `ENABLE_MTP=1` now benefits automatically from 100% cached MTP graphs.
+
+### 15.3 Priority #3 — Dense `MUL_MAT` Block-Parallel Quantization, `8×` 64B Work-Stealing & Adaptive Spin
+- **Dense `MUL_MAT` (`70%` of Decode Compute)**: Upstream `repack.cpp::forward_mul_mat` quantized `src1` single-threaded on `ith == 0` whenever `ne11 < 4` (explaining Stage 2's `+3–4 ms` excess `work_ms` on `T0` across 555 dense `MUL_MAT`s/token) and aligned chunks to `NB_COLS = 8` floats (`32 B` half-cache-line) with `4×` chunks/thread. Parallelizing `from_float` across `ne10` blocks (`ne11 < 4`) and switching both `repack.cpp` and `kleidiai.cpp` to **`8×` dynamic chunks + `64 B` (`16`-float) alignment** lets the `4.47 GHz` Oryon-L Prime cores steal ~27% more tiles without false sharing.
+- **Adaptive Inter-Token Spin (`GGML_RPC_SPIN_ADAPTIVE=1`)**: Tracks an asymmetric EMA of observed inter-graph pipeline gaps (`2..250 ms`) and bounds spin to `min(SPIN_MS, 1.25 × ema_gap + 10 ms)` (`~72 ms` instead of fixed `110 ms`), trimming post-turn idle spin by ~35% and keeping `RPC0/RPC2` `1–2°C` cooler while raising `A0` (pre-Top-K) from `10.43 → 10.56 tok/s`.
+
+### 15.4 Priority #4 — `35B Q4_0` Requantization (`34.9 GiB → 30.3 GiB`, `13.36 tok/s` Ceiling)
+- Inspecting `qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf` (`34,910 MiB`, `5.19 BPW`) revealed `output.weight` was **`Q8_0` (`515.31 MiB`)**, `blk.0..15` experts were `Q5_K`, `blk.16..39` experts were `Q6_K`, and `per_layer_token_embd.weight` (`PLE`) occupied `~10 GiB`.
+- Requantizing on the Zen 4 host (`llama-quantize --allow-requantize --output-tensor-type q4_0 ... Q4_0 12`, `33.9 s`) produced `qwen4-35b-tw-ud35-Q4_0.gguf` (**`30,339 MiB`, `4.51 BPW`**, shrinking `output.weight` `-47.1%` to `272.81 MiB` `Q4_0` and routing all 2D projections into native ARM `CPU_KLEIDIAI` `I8MM` `Q4_0` + 3D MoE experts into `144 MiB` `Q4_0` `CPU_REPACK`).
+- **Measured `Q4_0` Performance (`3× SM8750`, `15,15,10` + Top-1024 Logits + Adaptive Spin)**:
+  - **Average Decode (`tg140`)**: **`13.36 tok/s` (`p1 = 13.34`, `p2 = 13.39 tok/s`, quality sample `13.29 tok/s`)** — **+70.4% faster than the `7.84 tok/s` baseline** and **+21.6% faster than lossless `UD-Q4_K_XL` (`10.99 tok/s`)**, with `4,373 / 4,428 / 7,928 MiB` free RAM (`56°C / 45°C / 45°C`) and coherent Traditional Chinese technical prose. Exposed in `cluster.sh` as `[qwen4-35b-tw-ud35-vl-q4_0]` (`PREFER_35B_Q4_0=1` to preload as default).
+
+### 15.5 Updated Summary Table & `1,536`-Token Sustained Production Regression (`128K` + Vision)
+
+| Configuration (`3× SM8750`, Host `0` AI Layers) | `64K` Benchmark `tg` (Mixed / Tech) | `128K` + Vision `1,536`-Tok Sustained | Gain vs. `7.84` Base | Output Equivalence |
+| :--- | :---: | :---: | :---: | :--- |
+| §13 Baseline (`UD-Q4_K_XL`, MTP on, `fit 3800`, `spin=0`) | `7.84 tok/s` (`7.86 / 7.82`) | `~7.75 tok/s` | — | Reference |
+| §14 Winner (`UD-Q4_K_XL`, MTP off, `15/15/10`, `spin=110`, `0xfc`) | `10.43 tok/s` (`10.60 / 10.26`) | `9.60 tok/s` (`9.85 / 9.70 / 9.21`) | **+33.0%** | Bit-exact |
+| + Dense `8×` 64B Work-Stealing + Adaptive Spin (`A0`) | `10.56 tok/s` (`10.66 / 10.46`) | — | **+34.7%** | Bit-exact (`0ea124b4...`) |
+| + Cached-Graph MTP + Top-1024 Logits (`ENABLE_MTP=1`) | `9.65 tok/s` (`9.01 / 10.30`) | — | **+23.1%** (`+31%` peak) | Bit-exact (`0ea124b4...`) |
+| **+ On-Device Top-1024 FP32 Logits (`UD-Q4_K_XL` Prod Default)** | **`10.99 tok/s` (`10.87 / 11.11`, `12.02` win)** | **`10.31 tok/s` (`10.66 / 10.14 / 10.09`)** | **+40.2% (`+33%` @ `128K`)** | **100% Bit-exact (`0ea124b4...`)** |
+| **`qwen4-35b-tw-ud35-vl-q4_0` (`Q4_0` Requant + Top-1024)** | **`13.36 tok/s` (`13.34 / 13.39`)** | On-demand / `PREFER_35B_Q4_0=1` | **+70.4%** | Requantized `4.51 BPW` |
+
+In the updated `1,536`-token continuous `:11434` production regression (`131,072` ctx + `mmproj-F16.gguf` + all 4 resident models loaded), **every single 512-token turn remained above `10.0 tok/s`** (**Turn 1 `10.66` → Turn 2 `10.14` → Turn 3 `10.09 tok/s` = `10.31 tok/s` sustained**, temperatures `55–57°C / 44–45°C / 45–47°C`), eliminating the earlier Turn 3 thermal dip (`9.21 → 10.09 tok/s`).

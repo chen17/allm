@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index cc4b49d..47057a1 100644
+index cc4b49d..6d24827 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -209,6 +209,214 @@ typedef pthread_t ggml_thread_t;
+@@ -209,6 +209,224 @@ typedef pthread_t ggml_thread_t;
  #define GGML_THREADPOOL_N_THREADS_MASK (0xffffU)
  #define GGML_THREADPOOL_N_THREADS_BITS (16)
  
@@ -21,6 +21,7 @@ index cc4b49d..47057a1 100644
 +}
 +
 +static uint64_t g_ggml_tp_last_done_ns = 0;
++static uint64_t g_ggml_tp_ema_gap_ns   = 0;
 +
 +static inline uint64_t ggml_rpc_spin_ns(void) {
 +    static int64_t cached_ns = -1;
@@ -32,6 +33,15 @@ index cc4b49d..47057a1 100644
 +        cached_ns = (int64_t) ms * 1000000LL;
 +    }
 +    return (uint64_t) cached_ns;
++}
++
++static inline int ggml_rpc_spin_adaptive(void) {
++    static int cached = -1;
++    if (cached < 0) {
++        const char * env = getenv("GGML_RPC_SPIN_ADAPTIVE");
++        cached = (!env || atoi(env) != 0) ? 1 : 0;
++    }
++    return cached;
 +}
 +
 +int ggml_moe_prof_is_enabled(void);
@@ -217,7 +227,7 @@ index cc4b49d..47057a1 100644
  #if defined(__APPLE__)
  #include <unistd.h>
  #include <mach/mach.h>
-@@ -1789,6 +1997,9 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1789,6 +2007,9 @@ static void ggml_compute_forward_mul_mat_id(
  
      GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
  
@@ -227,7 +237,7 @@ index cc4b49d..47057a1 100644
      if (src1->type != vec_dot_type) {
          char * wdata = params->wdata;
  
-@@ -1830,6 +2041,8 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1830,6 +2051,8 @@ static void ggml_compute_forward_mul_mat_id(
  #endif
      }
  
@@ -236,7 +246,7 @@ index cc4b49d..47057a1 100644
      if (ith == 0) {
          // initialize matrix_row_counts
          memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
-@@ -1860,12 +2073,16 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1860,12 +2083,16 @@ static void ggml_compute_forward_mul_mat_id(
  
      ggml_barrier(params->threadpool);
  
@@ -253,7 +263,7 @@ index cc4b49d..47057a1 100644
  
          // tiled takes over if profitable for this expert (see tiled.h)
          if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
-@@ -1926,6 +2143,11 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1926,6 +2153,11 @@ static void ggml_compute_forward_mul_mat_id(
          }
      }
  
@@ -265,13 +275,35 @@ index cc4b49d..47057a1 100644
      ggml_compute_forward_mul_mat_id_scale(params, dst);
  }
  
-@@ -3328,6 +3550,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3328,6 +3560,38 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
      GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
  #endif
  
 +    const int moe_prof_on = ggml_moe_prof_is_enabled();
 +    int cur_layer = -1;
 +    int64_t max_tok_batch = 1;
++
++    if (state->ith == 0 && ggml_rpc_spin_ns() > 0 && ggml_rpc_spin_adaptive()) {
++#if defined(__clang__) || defined(__GNUC__)
++        const uint64_t prev_done = __atomic_load_n(&g_ggml_tp_last_done_ns, __ATOMIC_RELAXED);
++#else
++        const uint64_t prev_done = g_ggml_tp_last_done_ns;
++#endif
++        if (prev_done != 0) {
++            const uint64_t now_start = ggml_allm_now_ns();
++            const uint64_t gap_ns = (now_start > prev_done) ? (now_start - prev_done) : 0;
++            // Track active multi-node pipeline gaps (2 ms .. 250 ms), ignoring intra-step <2ms bursts and long idle pauses
++            if (gap_ns >= 2000000ULL && gap_ns < 250000000ULL) {
++#if defined(__clang__) || defined(__GNUC__)
++                uint64_t ema = __atomic_load_n(&g_ggml_tp_ema_gap_ns, __ATOMIC_RELAXED);
++                ema = (ema == 0) ? gap_ns : (gap_ns > ema ? ((ema + gap_ns) >> 1) : ((ema * 7 + gap_ns) >> 3));
++                __atomic_store_n(&g_ggml_tp_ema_gap_ns, ema, __ATOMIC_RELAXED);
++#else
++                g_ggml_tp_ema_gap_ns = (g_ggml_tp_ema_gap_ns == 0) ? gap_ns : ((g_ggml_tp_ema_gap_ns * 3 + gap_ns) >> 2);
++#endif
++            }
++        }
++    }
 +
 +    if (moe_prof_on && state->ith == 0 && g_moe_prof.graphs == 0 && g_moe_prof.nodes_exec == 0) {
 +        for (int i = 0; i < GGML_MOE_PROF_MAX_LAYERS; ++i) {
@@ -282,7 +314,7 @@ index cc4b49d..47057a1 100644
      for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
          struct ggml_tensor * node = cgraph->nodes[node_n];
  
-@@ -3340,6 +3572,25 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3340,6 +3604,25 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
              continue;
          }
  
@@ -308,7 +340,7 @@ index cc4b49d..47057a1 100644
          // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
          // Try fused ops, fall back to normal compute
          const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
-@@ -3349,6 +3600,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3349,6 +3632,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
              ggml_compute_forward(&params, node);
          }
  
@@ -317,7 +349,7 @@ index cc4b49d..47057a1 100644
          if (state->ith == 0 && cplan->abort_callback &&
                  cplan->abort_callback(cplan->abort_callback_data)) {
              atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
-@@ -3358,6 +3611,28 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3358,6 +3643,28 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
          if (node_n + 1 < cgraph->n_nodes) {
              ggml_barrier(state->threadpool);
          }
@@ -346,7 +378,7 @@ index cc4b49d..47057a1 100644
      }
  
  #ifdef GGML_USE_OPENMP
-@@ -3368,6 +3643,26 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3368,6 +3675,26 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
  
      ggml_barrier(state->threadpool);
  
@@ -373,18 +405,26 @@ index cc4b49d..47057a1 100644
  #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
      ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
  #endif
-@@ -3419,6 +3714,30 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state *
+@@ -3419,6 +3746,38 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state *
          ggml_thread_cpu_relax();
      }
  
 +    if (!state->pending) {
-+        const uint64_t spin_ns = ggml_rpc_spin_ns();
-+        if (spin_ns > 0) {
++        const uint64_t max_spin_ns = ggml_rpc_spin_ns();
++        if (max_spin_ns > 0) {
 +#if defined(__clang__) || defined(__GNUC__)
 +            const uint64_t last_done = __atomic_load_n(&g_ggml_tp_last_done_ns, __ATOMIC_RELAXED);
++            const uint64_t ema_gap   = __atomic_load_n(&g_ggml_tp_ema_gap_ns, __ATOMIC_RELAXED);
 +#else
 +            const uint64_t last_done = g_ggml_tp_last_done_ns;
++            const uint64_t ema_gap   = g_ggml_tp_ema_gap_ns;
 +#endif
++            uint64_t spin_ns = max_spin_ns;
++            if (ggml_rpc_spin_adaptive() && ema_gap > 0) {
++                uint64_t pred = (ema_gap * 5ULL) / 4ULL + 10000000ULL; // 1.25x observed gap + 10 ms safety margin
++                if (pred < 15000000ULL) pred = 15000000ULL;
++                if (pred < spin_ns) spin_ns = pred;
++            }
 +            if (last_done != 0) {
 +                while (!ggml_graph_compute_thread_ready(state)) {
 +                    for (int k = 0; k < 2048 && !ggml_graph_compute_thread_ready(state); ++k) {
@@ -404,8 +444,33 @@ index cc4b49d..47057a1 100644
      return state->pending;
  }
  
+diff --git a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
+index 02a3f90..0b387cf 100644
+--- a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
++++ b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
+@@ -71,7 +71,7 @@ struct ggml_kleidiai_context {
+     int sme_thread_cap; // <= 0 means "SME disabled/unknown"
+     int thread_hint;    // <= 0 means "no hint"
+     int chunk_multiplier;
+-} static ctx = { CPU_FEATURE_NONE, nullptr, nullptr, nullptr, nullptr, 0, -1, 4 };
++} static ctx = { CPU_FEATURE_NONE, nullptr, nullptr, nullptr, nullptr, 0, -1, 8 };
+ 
+ static inline bool is_sme_family(cpu_feature f) {
+     return (f & (CPU_FEATURE_SME | CPU_FEATURE_SME2)) != CPU_FEATURE_NONE;
+@@ -487,8 +487,9 @@ static inline size_t ceil_div_size(size_t a, size_t b) {
+ static inline size_t kleidiai_chunk_cols(size_t n, int nth_total, bool disable_chunking, size_t n_step) {
+     const size_t multiplier = (nth_total == 1 || disable_chunking) ? 1 : std::max<size_t>(1, (size_t) ctx.chunk_multiplier);
+     const size_t divisor = std::max<size_t>(1, (size_t) nth_total * multiplier);
+-    const size_t chunk_cols = align_up(std::max<size_t>(1, ceil_div_size(n, divisor)), n_step);
+-    return chunk_cols ? chunk_cols : n_step;
++    const size_t eff_step = (n_step > 0 && (16 % n_step == 0) && n >= (size_t) nth_total * 16) ? 16 : n_step;
++    const size_t chunk_cols = align_up(std::max<size_t>(1, ceil_div_size(n, divisor)), eff_step);
++    return chunk_cols ? chunk_cols : eff_step;
+ }
+ 
+ struct kleidiai_block_args {
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index a002f2d..b760ddd 100644
+index a002f2d..5fcecf1 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -16,6 +16,10 @@
@@ -419,7 +484,129 @@ index a002f2d..b760ddd 100644
  
  #include "repack.h"
  
-@@ -4842,6 +4846,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4694,68 +4698,76 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+ 
+         const ggml_from_float_t from_float = ggml_get_type_traits_cpu(PARAM_TYPE)->from_float;
+ 
+-        // INFO: Quantization is done in planes to avoid extra complexity in chunking.
+-        // Flattening dimensions not multiple of INTER_SIZE would require extra handling depending on how
+-        // the planes are broadcast.
+-        for (int64_t i12 = 0; i12 < ne12; i12++) {
+-            char * data_ptr  = (char *) src1->data + i12 * nb12;
+-            char * wdata_ptr = wdata + i12 * nbw2;
+-
+-            for (int64_t i11 = ith * 4; i11 < ne11 - ne11 % 4; i11 += nth * 4) {
+-                ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>((float *) (data_ptr + i11 * nb11),
+-                                                            (void *) (wdata_ptr + i11 * nbw1), 4, ne10);
++        // Parallelize src1 float32 -> quantized across ne10 blocks during single-token decode / 2-3 token verify (ne11 < 4 uses gemv)
++        const int64_t total_src1_rows = ne11 * ne12;
++        if (ne11 < 4 && total_src1_rows < (int64_t) nth * 2) {
++            const int64_t bs       = ggml_blck_size(PARAM_TYPE);
++            const size_t  nbw0     = ggml_type_size(PARAM_TYPE);
++            const int64_t n_blocks = ne10 / bs;
++            const int64_t b_start  = (ith * n_blocks) / nth;
++            const int64_t b_end    = ((ith + 1) * n_blocks) / nth;
++            const int64_t n_elems  = (b_end - b_start) * bs;
++            if (n_elems > 0) {
++                for (int64_t i12 = 0; i12 < ne12; i12++) {
++                    char * data_ptr  = (char *) src1->data + i12 * nb12;
++                    char * wdata_ptr = wdata + i12 * nbw2;
++                    for (int64_t i11 = 0; i11 < ne11; i11++) {
++                        from_float((const float *) (data_ptr + i11 * nb11 + b_start * bs * nb10),
++                                   (void *)        (wdata_ptr + i11 * nbw1 + b_start * nbw0),
++                                   n_elems);
++                    }
++                }
+             }
++        } else {
++            for (int64_t i12 = 0; i12 < ne12; i12++) {
++                char * data_ptr  = (char *) src1->data + i12 * nb12;
++                char * wdata_ptr = wdata + i12 * nbw2;
+ 
+-            const int64_t i11_processed = ne11 - ne11 % 4;
+-            for (int64_t i11 = i11_processed + ith; i11 < ne11; i11 += nth) {
+-                from_float((float *) (data_ptr + i11 * nb11), (void *) (wdata_ptr + i11 * nbw1), ne10);
++                for (int64_t i11 = ith * 4; i11 < ne11 - ne11 % 4; i11 += nth * 4) {
++                    ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>((float *) (data_ptr + i11 * nb11),
++                                                                (void *) (wdata_ptr + i11 * nbw1), 4, ne10);
++                }
++
++                const int64_t i11_processed = ne11 - ne11 % 4;
++                for (int64_t i11 = i11_processed + ith; i11 < ne11; i11 += nth) {
++                    from_float((float *) (data_ptr + i11 * nb11), (void *) (wdata_ptr + i11 * nbw1), ne10);
++                }
+             }
+         }
+ 
+         // disable for NUMA
+         const bool disable_chunking = ggml_is_numa();
+ 
+-        // 4x chunks per thread
++        // 8x chunks per thread + 64B (16-float) dst cache-line alignment for heterogeneous Prime/M dynamic stealing
+         const int64_t nr0 = ggml_nrows(op->src[0]);
++        const int64_t align_cols = (nr0 >= (int64_t) nth * 16 && (16 % NB_COLS == 0)) ? 16 : NB_COLS;
+ 
+-        int     nth_scaled  = nth * 4;
++        int     nth_scaled  = nth * 8;
+         int64_t chunk_size0 = (nr0 + nth_scaled - 1) / nth_scaled;
+         int64_t nchunk0     = (nr0 + chunk_size0 - 1) / chunk_size0;
+ 
+-        // src1 is chunked only by full planes.
+-        // When we flatten we need to address dimensions not multiple of the q8 INTER_SIZE
+-        // to route them thorugh GEMV.
+-        // nchunk1 = ne12 also avoids messing the chunking for models with no 3d tensors
+-        // to avoid affecting their performance
+         int64_t nchunk1 = ne12;
+ 
+-        // Ensure minimum chunk size to avoid alignment issues with high thread counts
+-        // Minimum chunk size should be at least NB_COLS to prevent overlapping chunks after alignment
+-        const int64_t min_chunk_size = NB_COLS;
++        const int64_t min_chunk_size = align_cols;
+         if (nchunk0 > 0 && (nr0 / nchunk0) < min_chunk_size && nr0 >= min_chunk_size) {
+             nchunk0 = (nr0 + min_chunk_size - 1) / min_chunk_size;
+         }
+ 
+         int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
+-        // Only increase nchunk0 to nth if it won't make chunks too small
+         if (nth == 1 || ((nchunk0 < nth || disable_chunking) && (nr0 + nth - 1) / nth >= min_chunk_size)) {
+             nchunk0 = nth;
+             dr0 = (nr0 + nchunk0 - 1) / nchunk0;
+         }
+ 
+-        // Ensure nchunk doesn't exceed the number of rows divided by minimum chunk size
+-        // This prevents creating too many tiny chunks that could overlap after alignment
+         const int64_t max_nchunk = (nr0 + min_chunk_size - 1) / min_chunk_size;
+         nchunk0                  = MIN(nchunk0, max_nchunk);
+ 
+         if (ith == 0) {
+-            // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
+             ggml_threadpool_chunk_set(params->threadpool, nth);
+         }
+ 
+         ggml_barrier(params->threadpool);
+ 
+-        // The first chunk comes from our thread_id, the rest will get auto-assigned.
+         int current_chunk = ith;
+ 
+         while (current_chunk < nchunk0 * nchunk1) {
+@@ -4765,14 +4777,11 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+             int64_t src0_start = dr0 * ith0;
+             int64_t src0_end   = MIN(src0_start + dr0, nr0);
+ 
+-            // full-plane range for src1
+             int64_t src1_start = ith1 * ne11;
+             int64_t src1_end = (ith1 + 1) * ne11;
+ 
+-            // Align boundaries to NB_COLS - round up to ensure all data is included
+-            // The chunk size limiting above ensures chunks are large enough to prevent overlaps
+-            src0_start = (src0_start % NB_COLS) ? src0_start + NB_COLS - (src0_start % NB_COLS) : src0_start;
+-            src0_end   = (src0_end % NB_COLS) ? src0_end + NB_COLS - (src0_end % NB_COLS) : src0_end;
++            src0_start = (src0_start % align_cols) ? src0_start + align_cols - (src0_start % align_cols) : src0_start;
++            src0_end   = (src0_end % align_cols) ? src0_end + align_cols - (src0_end % align_cols) : src0_end;
+             src0_end   = MIN(src0_end, ne01);
+ 
+             // Make sure current plane is the last one before exiting
+@@ -4842,6 +4851,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          int32_t * active_experts = p_n_active + 1;
          char    * gemm_scratch   = wdata + off_scratch;
  
@@ -429,7 +616,7 @@ index a002f2d..b760ddd 100644
          // src1: float32 => param type (parallelize across ne10 blocks during single-token decode / small batches!)
          const int64_t total_src1_rows = ne11 * ne12;
          if (total_src1_rows >= (int64_t) nth * 2) {
-@@ -4872,6 +4879,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4872,6 +4884,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
              }
          }
  
@@ -438,7 +625,7 @@ index a002f2d..b760ddd 100644
  #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
  
          if (ith == 0) {
-@@ -4905,6 +4914,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4905,6 +4919,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
          ggml_barrier(params->threadpool);
  
@@ -447,7 +634,7 @@ index a002f2d..b760ddd 100644
          const int32_t n_active = *p_n_active;
          if (n_active <= 0) {
              return;
-@@ -4994,6 +5005,15 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4994,6 +5010,15 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
              chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
          }
@@ -464,10 +651,157 @@ index a002f2d..b760ddd 100644
      }
  
 diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
-index 647b208..d76684f 100644
+index 647b208..08ef2b0 100644
 --- a/ggml/src/ggml-rpc/ggml-rpc.cpp
 +++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
-@@ -573,6 +573,23 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input,
+@@ -25,6 +25,7 @@
+ #include <filesystem>
+ #include <algorithm>
+ #include <atomic>
++#include <cmath>
+ #if defined(__linux__)
+ #include <sched.h>
+ #include <sys/resource.h>
+@@ -86,6 +87,7 @@ enum rpc_cmd {
+     RPC_CMD_SUPPORTS_OP_BATCH,
+     RPC_CMD_SUPPORTS_OP,
+     RPC_CMD_NONE,
++    RPC_CMD_GET_TENSOR_TOPK,
+     RPC_CMD_COUNT,
+ };
+ 
+@@ -119,6 +121,7 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
+         case RPC_CMD_SUPPORTS_OP_BATCH: return "SUPPORTS_OP_BATCH";
+         case RPC_CMD_SUPPORTS_OP:       return "SUPPORTS_OP";
+         case RPC_CMD_NONE:              return "NONE";
++        case RPC_CMD_GET_TENSOR_TOPK:   return "GET_TENSOR_TOPK";
+         default:                        return "UNKNOWN";
+     }
+ }
+@@ -243,6 +246,24 @@ struct rpc_msg_get_tensor_req {
+     uint64_t size;
+ };
+ 
++struct rpc_msg_get_tensor_topk_req {
++    rpc_tensor tensor;
++    uint64_t   offset;
++    uint64_t   size;
++    uint32_t   top_k;
++    uint32_t   reserved;
++};
++
++struct rpc_topk_row_hdr {
++    float    fill_val;
++    uint32_t actual_k;
++};
++
++struct rpc_topk_item {
++    uint32_t idx;
++    float    val;
++};
++
+ struct rpc_msg_copy_tensor_req {
+     rpc_tensor src;
+     rpc_tensor dst;
+@@ -330,6 +351,7 @@ RPC_MSG_TYPES(RPC_CMD_INIT_TENSOR,       rpc_msg_init_tensor_req,       void);
+ RPC_MSG_TYPES(RPC_CMD_MEMSET_TENSOR,     rpc_msg_memset_tensor_req,     void);
+ RPC_MSG_TYPES(RPC_CMD_SET_TENSOR_HASH,   rpc_msg_set_tensor_hash_req,   rpc_msg_set_tensor_hash_rsp);
+ RPC_MSG_TYPES(RPC_CMD_GET_TENSOR,        rpc_msg_get_tensor_req,        std::vector<uint8_t>);
++RPC_MSG_TYPES(RPC_CMD_GET_TENSOR_TOPK,   rpc_msg_get_tensor_topk_req,   std::vector<uint8_t>);
+ RPC_MSG_TYPES(RPC_CMD_GET_TENSOR_2D,     rpc_msg_tensor_2d_req,         std::vector<uint8_t>);
+ RPC_MSG_TYPES(RPC_CMD_COPY_TENSOR,       rpc_msg_copy_tensor_req,       rpc_msg_copy_tensor_rsp);
+ RPC_MSG_TYPES(RPC_CMD_GRAPH_RECOMPUTE,   rpc_msg_graph_recompute_req,   void);
+@@ -424,6 +446,89 @@ static uint64_t op_layout_key(const ggml_tensor * op) {
+     return fnv_hash((const uint8_t *)key, sizeof(key));
+ }
+ 
++// Offset-agnostic key for supports_op_cache so GGML_OP_VIEW's per-token KV byte offset
++// does not cause false supports_op RPC cache misses during dynamic / MTP graph splits.
++static uint64_t supports_op_layout_key(const ggml_tensor * op) {
++    struct op_layout_key_tensor {
++        uint32_t type;
++        uint32_t op;
++        int32_t  op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)];
++        int64_t  ne[GGML_MAX_DIMS];
++        uint64_t nb[GGML_MAX_DIMS];
++    };
++    op_layout_key_tensor key[1 + GGML_MAX_SRC];
++    memset(key, 0, sizeof(key));
++    for (int i = 0; i < 1 + GGML_MAX_SRC; i++) {
++        const ggml_tensor * t = i == 0 ? op : op->src[i - 1];
++        if (t == nullptr) {
++            key[i].type = UINT32_MAX;
++            continue;
++        }
++        key[i].type = t->type;
++        if (i == 0) {
++            key[i].op = t->op;
++            if (t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE) {
++                memcpy(key[i].op_params, t->op_params, sizeof(key[i].op_params));
++            }
++        }
++        for (int j = 0; j < GGML_MAX_DIMS; j++) {
++            key[i].ne[j] = t->ne[j];
++            key[i].nb[j] = t->nb[j];
++        }
++    }
++    return fnv_hash((const uint8_t *)key, sizeof(key));
++}
++
++static inline uint32_t rpc_logits_topk_count() {
++    static const uint32_t cached = []() {
++        const char * env = std::getenv("GGML_RPC_LOGITS_TOPK");
++        int v = env ? std::atoi(env) : 1024;
++        if (v <= 0) return 0U;
++        if (v > 16384) v = 16384;
++        return (uint32_t) v;
++    }();
++    return cached;
++}
++
++static inline bool rpc_graph_hash_cache_enabled() {
++    static const bool cached = []() {
++        const char * env = std::getenv("GGML_RPC_GRAPH_HASH_CACHE");
++        return env == nullptr || std::atoi(env) != 0;
++    }();
++    return cached;
++}
++
++static inline bool rpc_should_use_logits_topk(
++        const ggml_tensor * tensor, size_t offset, size_t size,
++        uint32_t & out_k, uint32_t & out_n_vocab, uint32_t & out_n_rows) {
++    const uint32_t k = rpc_logits_topk_count();
++    if (k == 0 || tensor == nullptr || tensor->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (strncmp(tensor->name, "result_output", 13) != 0) {
++        return false;
++    }
++    const int64_t nv = tensor->ne[0];
++    if (nv < 16384 || nv > (int64_t) UINT32_MAX || (int64_t) k * 4 >= nv) {
++        return false;
++    }
++    const size_t row_bytes = (size_t) nv * sizeof(float);
++    if (tensor->nb[0] != sizeof(float) || tensor->nb[1] != row_bytes) {
++        return false;
++    }
++    if (size < row_bytes || (offset % row_bytes) != 0 || (size % row_bytes) != 0) {
++        return false;
++    }
++    const size_t n_rows = size / row_bytes;
++    if (n_rows == 0 || n_rows > 16) {
++        return false;
++    }
++    out_k       = k;
++    out_n_vocab = (uint32_t) nv;
++    out_n_rows  = (uint32_t) n_rows;
++    return true;
++}
++
+ // builds a variable-size request; the buffer must not change once queued
+ struct rpc_writer {
+     std::shared_ptr<std::vector<uint8_t>> buf = std::make_shared<std::vector<uint8_t>>();
+@@ -573,6 +678,23 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input,
  
  // RPC client-side implementation
  
@@ -491,7 +825,15 @@ index 647b208..d76684f 100644
  // with busy spinning on, the dispatcher still blocks on its queue after this long without commands
  static constexpr auto RPC_BUSY_SPIN_IDLE_TIME = std::chrono::milliseconds(100);
  
-@@ -728,14 +745,15 @@ public:
+@@ -678,6 +800,7 @@ public:
+ 
+     void send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size);
+     void send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output = nullptr, size_t output_size = 0);
++    void send_topk(std::shared_ptr<const void> input, size_t input_size, void * user_dst, uint32_t n_vocab, uint32_t top_k, uint32_t n_rows, bool is_async);
+ 
+     // sends the request of `cmd` and waits for the response, if the command has one
+     template <rpc_cmd cmd>
+@@ -728,14 +851,20 @@ public:
  
  private:
      struct rpc_msg {
@@ -510,12 +852,24 @@ index 647b208..d76684f 100644
 +        size_t                                    output_size;
 +        const void                              * payload      = nullptr;
 +        size_t                                    payload_size = 0;
++        std::vector<uint8_t>                      topk_rx_buf;
++        void                                    * topk_user_dst = nullptr;
++        uint32_t                                  topk_n_vocab  = 0;
++        uint32_t                                  topk_k        = 0;
++        uint32_t                                  topk_n_rows   = 0;
 +        std::chrono::steady_clock::time_point     enqueue_ts   = {};
 +        std::promise<void>                        completion;
      };
      using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
      using rpc_msg_queue = message_queue<rpc_msg_ptr>;
-@@ -752,6 +770,7 @@ private:
+@@ -747,11 +876,14 @@ private:
+ 
+     std::mutex graph_mutex;
+     std::unordered_map<uint32_t, std::unordered_set<uint64_t>> graph_uids;
++    std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint64_t>> graph_uid_aliases;
++    std::unordered_map<uint32_t, std::unordered_map<uint64_t, std::unordered_set<uint64_t>>> graph_uid_buffers;
+ 
+     rpc_msg_queue queue;
      socket_ptr    sock;
  
      rpc_dispatcher_flags flags = {};
@@ -523,7 +877,7 @@ index 647b208..d76684f 100644
  
      std::atomic_uint busy_spin_users = 0;
      std::atomic_bool running;
-@@ -772,6 +791,9 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
+@@ -772,6 +904,9 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
      msg->output_size = output_size;
      msg->payload = payload;
      msg->payload_size = payload_size;
@@ -533,7 +887,7 @@ index 647b208..d76684f 100644
      GGML_ASSERT(queue.push(msg));
      auto future = msg->completion.get_future();
      future.wait();
-@@ -784,6 +806,9 @@ void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> in
+@@ -784,13 +919,45 @@ void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> in
      msg->input_size = input_size;
      msg->output = output;
      msg->output_size = output_size;
@@ -543,7 +897,33 @@ index 647b208..d76684f 100644
      GGML_ASSERT(queue.push(msg));
  }
  
-@@ -791,6 +816,9 @@ ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
++void rpc_dispatcher::send_topk(std::shared_ptr<const void> input, size_t input_size, void * user_dst, uint32_t n_vocab, uint32_t top_k, uint32_t n_rows, bool is_async) {
++    const size_t row_wire = sizeof(rpc_topk_row_hdr) + (size_t) top_k * sizeof(rpc_topk_item);
++    const size_t tot_wire = (size_t) n_rows * row_wire;
++    auto msg = std::make_shared<rpc_msg>();
++    msg->cmd = RPC_CMD_GET_TENSOR_TOPK;
++    msg->input = std::move(input);
++    msg->input_size = input_size;
++    msg->topk_rx_buf.resize(tot_wire);
++    msg->output = msg->topk_rx_buf.data();
++    msg->output_size = tot_wire;
++    msg->topk_user_dst = user_dst;
++    msg->topk_n_vocab  = n_vocab;
++    msg->topk_k        = top_k;
++    msg->topk_n_rows   = n_rows;
++    if (rpc_trace_profile_enabled()) {
++        msg->enqueue_ts = std::chrono::steady_clock::now();
++    }
++    if (is_async) {
++        GGML_ASSERT(queue.push(msg));
++    } else {
++        auto future = msg->completion.get_future();
++        GGML_ASSERT(queue.push(msg));
++        future.wait();
++    }
++}
++
+ ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
      rpc_event * ev = new rpc_event;
      ev->msg = std::make_shared<rpc_msg>();
      ev->msg->cmd = RPC_CMD_NONE;
@@ -553,7 +933,7 @@ index 647b208..d76684f 100644
      ev->sf = ev->msg->completion.get_future().share();
      GGML_ASSERT(queue.push(ev->msg));
      return new ggml_backend_event {
-@@ -813,6 +841,9 @@ void rpc_dispatcher::event_record(ggml_backend_event_t event) {
+@@ -813,6 +980,9 @@ void rpc_dispatcher::event_record(ggml_backend_event_t event) {
      rpc_event * ev = (rpc_event *)event->context;
      ev->msg = std::make_shared<rpc_msg>();
      ev->msg->cmd = RPC_CMD_NONE;
@@ -563,7 +943,7 @@ index 647b208..d76684f 100644
      ev->sf = ev->msg->completion.get_future().share();
      GGML_ASSERT(queue.push(ev->msg));
  }
-@@ -821,6 +852,9 @@ void rpc_dispatcher::synchronize() {
+@@ -821,6 +991,9 @@ void rpc_dispatcher::synchronize() {
      // to ensure all messages are processed, submit dummy message and wait for it to complete
      auto msg = std::make_shared<rpc_msg>();
      msg->cmd = RPC_CMD_NONE;
@@ -573,7 +953,7 @@ index 647b208..d76684f 100644
      GGML_ASSERT(queue.push(msg));
      msg->completion.get_future().wait();
  }
-@@ -855,6 +889,8 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
+@@ -855,6 +1028,8 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
          LOG_ERROR("RPC handshake failed for %s\n", endpoint.c_str());
          return false;
      }
@@ -582,7 +962,7 @@ index 647b208..d76684f 100644
      LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
      running = true;
      thread = std::thread(rpc_dispatcher_trampoline, this);
-@@ -866,6 +902,57 @@ void rpc_dispatcher::work() {
+@@ -866,6 +1041,57 @@ void rpc_dispatcher::work() {
          const char * env = std::getenv("GGML_RPC_HOST_SPIN");
          return env == nullptr || std::atoi(env) != 0;
      }();
@@ -640,7 +1020,7 @@ index 647b208..d76684f 100644
      auto last_cmd = std::chrono::steady_clock::now();
      while (running) {
          rpc_msg_ptr msg_ptr;
-@@ -880,11 +967,20 @@ void rpc_dispatcher::work() {
+@@ -880,28 +1106,79 @@ void rpc_dispatcher::work() {
          } else if (!queue.pop(&msg_ptr)) {
              break;
          }
@@ -662,7 +1042,24 @@ index 647b208..d76684f 100644
              if (msg_ptr->output) {
                  bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
                  RPC_STATUS_ASSERT(status);
-@@ -892,16 +988,41 @@ void rpc_dispatcher::work() {
++                if (msg_ptr->cmd == RPC_CMD_GET_TENSOR_TOPK && msg_ptr->topk_user_dst != nullptr) {
++                    const size_t row_wire = sizeof(rpc_topk_row_hdr) + (size_t) msg_ptr->topk_k * sizeof(rpc_topk_item);
++                    for (uint32_t r = 0; r < msg_ptr->topk_n_rows; ++r) {
++                        float * dst_row = (float *) msg_ptr->topk_user_dst + (size_t) r * msg_ptr->topk_n_vocab;
++                        const uint8_t * rp = msg_ptr->topk_rx_buf.data() + (size_t) r * row_wire;
++                        rpc_topk_row_hdr hdr;
++                        memcpy(&hdr, rp, sizeof(hdr));
++                        std::fill(dst_row, dst_row + msg_ptr->topk_n_vocab, hdr.fill_val);
++                        const rpc_topk_item * items = (const rpc_topk_item *) (rp + sizeof(hdr));
++                        const uint32_t ak = std::min(hdr.actual_k, msg_ptr->topk_k);
++                        for (uint32_t j = 0; j < ak; ++j) {
++                            if (items[j].idx < msg_ptr->topk_n_vocab) {
++                                dst_row[items[j].idx] = items[j].val;
++                            }
++                        }
++                    }
++                }
+             } else {
                  bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
                  RPC_STATUS_ASSERT(status);
              }
@@ -707,7 +1104,365 @@ index 647b208..d76684f 100644
  }
  
  rpc_dispatcher::~rpc_dispatcher() {
-@@ -3291,15 +3412,64 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+@@ -1117,6 +1394,17 @@ static void ggml_backend_rpc_buffer_get_tensor(ggml_backend_buffer_t buffer, con
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
+              rpc_log_format_size(size).c_str());
++    uint32_t top_k = 0, n_vocab = 0, n_rows = 0;
++    if (rpc_should_use_logits_topk(tensor, offset, size, top_k, n_vocab, n_rows)) {
++        auto request = std::make_shared<rpc_msg_get_tensor_topk_req>();
++        request->tensor   = serialize_tensor(tensor);
++        request->offset   = offset;
++        request->size     = size;
++        request->top_k    = top_k;
++        request->reserved = 0;
++        ctx->dispatcher->send_topk(request, sizeof(*request), data, n_vocab, top_k, n_rows, false);
++        return;
++    }
+     auto request = std::make_shared<rpc_msg_get_tensor_req>();
+     request->tensor = serialize_tensor(tensor);
+     request->offset = offset;
+@@ -1319,6 +1607,17 @@ static void ggml_backend_rpc_get_tensor_async(ggml_backend_t backend, const ggml
+     ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *)backend->context;
+     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
+              rpc_log_format_size(size).c_str());
++    uint32_t top_k = 0, n_vocab = 0, n_rows = 0;
++    if (rpc_should_use_logits_topk(tensor, offset, size, top_k, n_vocab, n_rows)) {
++        auto request = std::make_shared<rpc_msg_get_tensor_topk_req>();
++        request->tensor   = serialize_tensor(tensor);
++        request->offset   = offset;
++        request->size     = size;
++        request->top_k    = top_k;
++        request->reserved = 0;
++        ctx->dispatcher->send_topk(request, sizeof(*request), data, n_vocab, top_k, n_rows, true);
++        return;
++    }
+     auto request = std::make_shared<rpc_msg_get_tensor_req>();
+     request->tensor = serialize_tensor(tensor);
+     request->offset = offset;
+@@ -1353,7 +1652,10 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
+ }
+ 
+ // | rpc_msg_graph_compute_req | nodes (n_nodes * uint64_t) | n_tensors (uint32_t) | tensors (n_tensors * rpc_tensor) |
+-static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher) {
++static rpc_writer serialize_graph(
++        uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher,
++        uint64_t * out_canonical_uid = nullptr,
++        std::unordered_set<uint64_t> * out_used_buffers = nullptr) {
+     const uint32_t n_nodes = cgraph->n_nodes;
+     std::vector<rpc_tensor> tensors;
+     std::unordered_set<ggml_tensor*> visited;
+@@ -1361,8 +1663,42 @@ static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, c
+         add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited);
+     }
+     const uint32_t n_tensors = tensors.size();
++
++    uint64_t wire_uid = cgraph->uid;
++    if (out_canonical_uid != nullptr || out_used_buffers != nullptr) {
++        std::unordered_map<uint64_t, uint32_t> id_to_idx;
++        id_to_idx.reserve(n_tensors * 2 + 1);
++        for (uint32_t i = 0; i < n_tensors; ++i) {
++            id_to_idx[tensors[i].id] = i + 1;
++            if (out_used_buffers && tensors[i].buffer != 0) {
++                out_used_buffers->insert(tensors[i].buffer);
++            }
++        }
++        if (out_canonical_uid != nullptr) {
++            uint64_t h1 = fnv_hash((const uint8_t *) &device, sizeof(device), 0xcbf29ce484222325ULL);
++            uint64_t h2 = fnv_hash((const uint8_t *) &n_nodes, sizeof(n_nodes), 0x84222325cbf29ce4ULL);
++            for (uint32_t i = 0; i < n_nodes; ++i) {
++                const uint32_t nidx = id_to_idx[reinterpret_cast<uint64_t>(cgraph->nodes[i])];
++                h1 = fnv_hash((const uint8_t *) &nidx, sizeof(nidx), h1);
++                h2 ^= (uint64_t) nidx * 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2);
++            }
++            for (uint32_t i = 0; i < n_tensors; ++i) {
++                rpc_tensor norm = tensors[i];
++                norm.id = i + 1;
++                for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                    norm.src[s] = norm.src[s] ? id_to_idx[norm.src[s]] : 0;
++                }
++                norm.view_src = norm.view_src ? id_to_idx[norm.view_src] : 0;
++                h1 = fnv_hash((const uint8_t *) &norm, sizeof(norm), h1);
++                h2 = fnv_hash((const uint8_t *) &norm, sizeof(norm), h2 ^ 0x517cc1b727220a95ULL);
++            }
++            *out_canonical_uid = (h1 ^ (h2 * 0x9e3779b97f4a7c15ULL)) | (1ULL << 63);
++            wire_uid = *out_canonical_uid;
++        }
++    }
++
+     rpc_writer writer(sizeof(rpc_msg_graph_compute_req) + n_nodes*sizeof(uint64_t) + sizeof(n_tensors) + n_tensors*sizeof(rpc_tensor));
+-    writer.write(rpc_msg_graph_compute_req{ device, cgraph->uid, n_nodes });
++    writer.write(rpc_msg_graph_compute_req{ device, wire_uid, n_nodes });
+     for (uint32_t i = 0; i < n_nodes; i++) {
+         writer.write(reinterpret_cast<uint64_t>(cgraph->nodes[i]));
+     }
+@@ -1375,29 +1711,81 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph)
+     std::lock_guard<std::mutex> lock(graph_mutex);
+     GGML_ASSERT(cgraph->n_nodes > 0);
+     auto & device_graph_uids = graph_uids[device];
+-    bool reuse = cgraph->uid != 0 && device_graph_uids.count(cgraph->uid) > 0;
+-    LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, reuse: %s\n", __func__, device, cgraph->uid, cgraph->n_nodes, reuse ? "yes" : "no");
+-    if (reuse) {
+-        call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, cgraph->uid });
+-    } else {
++    auto & aliases           = graph_uid_aliases[device];
++    auto & uid_bufs          = graph_uid_buffers[device];
++
++    if (cgraph->uid != 0) {
++        if (device_graph_uids.count(cgraph->uid) > 0) {
++            call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, cgraph->uid });
++            return;
++        }
++        auto ait = aliases.find(cgraph->uid);
++        if (ait != aliases.end() && device_graph_uids.count(ait->second) > 0) {
++            call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, ait->second });
++            return;
++        }
++    }
++
++    uint64_t canonical_uid = 0;
++    std::unordered_set<uint64_t> used_bufs;
++    const bool use_hash = rpc_graph_hash_cache_enabled();
++    rpc_writer writer = serialize_graph(
++        device, cgraph, this,
++        use_hash ? &canonical_uid : nullptr,
++        &used_bufs);
++
++    const uint64_t eff_uid = use_hash ? canonical_uid : cgraph->uid;
++    if (eff_uid != 0 && device_graph_uids.count(eff_uid) > 0) {
+         if (cgraph->uid != 0) {
+-            if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
+-                LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
+-                        __func__, device, device_graph_uids.size());
+-                device_graph_uids.clear();
+-            }
+-            device_graph_uids.insert(cgraph->uid);
++            aliases[cgraph->uid] = eff_uid;
+         }
+-        rpc_writer writer = serialize_graph(device, cgraph, this);
+-        LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
+-        send_async(RPC_CMD_GRAPH_COMPUTE, writer.data(), writer.size());
++        call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, eff_uid });
++        return;
+     }
++
++    if (eff_uid != 0) {
++        if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
++            LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
++                    __func__, device, device_graph_uids.size());
++            device_graph_uids.clear();
++            aliases.clear();
++            uid_bufs.clear();
++        }
++        device_graph_uids.insert(eff_uid);
++        uid_bufs[eff_uid] = std::move(used_bufs);
++        if (cgraph->uid != 0 && cgraph->uid != eff_uid) {
++            aliases[cgraph->uid] = eff_uid;
++        }
++    }
++    LOG_DBG2("[%s] serialized graph: %s (uid=%" PRIu64 ")\n", __func__, rpc_log_format_size(writer.size()).c_str(), eff_uid);
++    send_async(RPC_CMD_GRAPH_COMPUTE, writer.data(), writer.size());
+ }
+ 
+ void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
+-    // the server discards all of its cached graphs when a buffer is freed, forget them here too
++    // selectively evict only cached graphs that actually referenced remote_ptr, staying in lockstep with server
+     std::lock_guard<std::mutex> lock(graph_mutex);
+-    graph_uids.clear();
++    for (auto & [dev, uids] : graph_uids) {
++        auto & ubufs   = graph_uid_buffers[dev];
++        auto & aliases = graph_uid_aliases[dev];
++        for (auto it = uids.begin(); it != uids.end(); ) {
++            auto bit = ubufs.find(*it);
++            if (bit == ubufs.end() || bit->second.count(remote_ptr) > 0) {
++                if (bit != ubufs.end()) {
++                    ubufs.erase(bit);
++                }
++                it = uids.erase(it);
++            } else {
++                ++it;
++            }
++        }
++        for (auto ait = aliases.begin(); ait != aliases.end(); ) {
++            if (uids.count(ait->second) == 0) {
++                ait = aliases.erase(ait);
++            } else {
++                ++ait;
++            }
++        }
++    }
+     call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
+ }
+ 
+@@ -1659,6 +2047,7 @@ public:
+     bool set_tensor_2d(const std::vector<uint8_t> & input);
+     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
+     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
++    bool get_tensor_topk(const rpc_msg_get_tensor_topk_req & request, std::vector<uint8_t> & response);
+     bool get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vector<uint8_t> & response);
+     bool copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response);
+     bool graph_compute(const std::vector<uint8_t> & input);
+@@ -1673,9 +2062,10 @@ public:
+     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
+ 
+     struct stored_graph {
+-        std::vector<uint8_t>       buffer;
+-        ggml_cgraph              * graph = nullptr;
+-        std::vector<ggml_tensor *> tensors;
++        std::vector<uint8_t>                      buffer;
++        ggml_cgraph                             * graph = nullptr;
++        std::vector<ggml_tensor *>                tensors;
++        std::unordered_set<ggml_backend_buffer_t> used_buffers;
+     };
+ 
+ private:
+@@ -2325,8 +2715,15 @@ bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
+     // will have to re-serialize its graphs from now on.
+     // Erase the entries, so that the cache size stays in step with the client,
+     // which forgets its graph uids too.
++    // Selectively erase only cached graphs referencing the freed buffer (in lockstep with client).
+     for (auto & sgs : stored_graphs) {
+-        sgs.clear();
++        for (auto it = sgs.begin(); it != sgs.end(); ) {
++            if (it->second.used_buffers.empty() || it->second.used_buffers.count(buffer) > 0) {
++                it = sgs.erase(it);
++            } else {
++                ++it;
++            }
++        }
+     }
+     free_repacked_buffer(buffer);
+     ggml_backend_buffer_free(buffer);
+@@ -2681,11 +3078,111 @@ bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<
+              rpc_log_format_size(request.size).c_str());
+ 
+     ensure_non_cpu_extra(tensor, true);
+-    response.resize(request.size, 0);
++    response.resize(request.size);
+     ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);
+     return true;
+ }
+ 
++bool rpc_server::get_tensor_topk(const rpc_msg_get_tensor_topk_req & request, std::vector<uint8_t> & response) {
++    sync_all_backends();
++    ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
++    if (!rpc_check_region(__func__, tensor, request.offset, request.size)) {
++        return false;
++    }
++    if (tensor->type != GGML_TYPE_F32 || tensor->ne[0] <= 0 || request.top_k == 0) {
++        return false;
++    }
++    const uint32_t n_vocab   = (uint32_t) tensor->ne[0];
++    const size_t   row_bytes = (size_t) n_vocab * sizeof(float);
++    if (request.size < row_bytes || (request.offset % row_bytes) != 0 || (request.size % row_bytes) != 0) {
++        return false;
++    }
++    const uint32_t n_rows   = (uint32_t) (request.size / row_bytes);
++    const uint32_t k        = request.top_k;
++    const uint32_t actual_k = std::min(k, n_vocab);
++    const size_t   row_wire = sizeof(rpc_topk_row_hdr) + (size_t) k * sizeof(rpc_topk_item);
++    response.assign((size_t) n_rows * row_wire, 0);
++
++    std::vector<float> host_scratch;
++    const float * base_floats = nullptr;
++    if (!is_non_cpu_buffer(tensor->buffer) && tensor->data != nullptr) {
++        base_floats = (const float *) ((const char *) tensor->data + request.offset);
++    } else {
++        ensure_non_cpu_extra(tensor, true);
++        host_scratch.resize(request.size / sizeof(float));
++        ggml_backend_tensor_get(tensor, host_scratch.data(), request.offset, request.size);
++        base_floats = host_scratch.data();
++    }
++
++    thread_local std::vector<rpc_topk_item> cands;
++    thread_local std::vector<float>         samples;
++
++    for (uint32_t r = 0; r < n_rows; ++r) {
++        const float * row = base_floats + (size_t) r * n_vocab;
++        cands.clear();
++
++        bool used_fast_filter = false;
++        if (n_vocab >= actual_k * 8 && n_vocab >= 8192) {
++            const uint32_t stride = 64;
++            samples.clear();
++            samples.reserve(n_vocab / stride + 1);
++            for (uint32_t i = 0; i < n_vocab; i += stride) {
++                const float v = row[i];
++                if (!std::isnan(v)) {
++                    samples.push_back(v);
++                }
++            }
++            const size_t target_s = std::min<size_t>(samples.size() ? samples.size() - 1 : 0,
++                                                     (size_t) (actual_k * 2) / stride + 24);
++            if (samples.size() > target_s + 4) {
++                std::nth_element(samples.begin(), samples.begin() + target_s, samples.end(),
++                                 [](float a, float b) { return a > b; });
++                const float cutoff = samples[target_s];
++                cands.reserve(actual_k * 4);
++                for (uint32_t i = 0; i < n_vocab; ++i) {
++                    const float v = row[i];
++                    if (v >= cutoff) {
++                        cands.push_back({ i, v });
++                    }
++                }
++                if (cands.size() >= actual_k) {
++                    used_fast_filter = true;
++                }
++            }
++        }
++
++        if (!used_fast_filter) {
++            cands.resize(n_vocab);
++            for (uint32_t i = 0; i < n_vocab; ++i) {
++                const float v = row[i];
++                cands[i] = { i, std::isnan(v) ? -1e30f : v };
++            }
++        }
++
++        if (cands.size() > actual_k) {
++            std::nth_element(cands.begin(), cands.begin() + actual_k, cands.end(),
++                             [](const rpc_topk_item & a, const rpc_topk_item & b) { return a.val > b.val; });
++        }
++
++        float min_top = cands.empty() ? -1e9f : cands[0].val;
++        for (uint32_t j = 1; j < actual_k; ++j) {
++            if (cands[j].val < min_top) {
++                min_top = cands[j].val;
++            }
++        }
++        rpc_topk_row_hdr hdr;
++        hdr.fill_val = std::isfinite(min_top) ? (min_top - 20.0f) : -1e9f;
++        hdr.actual_k = actual_k;
++
++        uint8_t * dst_wire = response.data() + (size_t) r * row_wire;
++        memcpy(dst_wire, &hdr, sizeof(hdr));
++        if (actual_k > 0) {
++            memcpy(dst_wire + sizeof(hdr), cands.data(), (size_t) actual_k * sizeof(rpc_topk_item));
++        }
++    }
++    return true;
++}
++
+ bool rpc_server::get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vector<uint8_t> & response) {
+     sync_all_backends();
+     ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+@@ -2826,6 +3323,15 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
+         }
+     }
+ 
++    sg.used_buffers.clear();
++    for (ggml_tensor * t : created) {
++        if (t && t->buffer) {
++            sg.used_buffers.insert(t->buffer);
++        }
++        if (t && t->view_src && t->view_src->buffer) {
++            sg.used_buffers.insert(t->view_src->buffer);
++        }
++    }
+     sg.tensors = std::move(created);
+     ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+@@ -3291,15 +3797,64 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
      sock->update_caps(req.conn_caps);
      LOG_DBG("[%s] client connected, transport: %s\n", __func__, sock->transport_name());
      std::vector<uint8_t> input;
@@ -772,7 +1527,15 @@ index 647b208..d76684f 100644
          LOG_DBG2("[%s] %s\n", __func__, rpc_cmd_name((enum rpc_cmd)cmd));
          bool ok = false;
          try {
-@@ -3354,6 +3524,21 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+@@ -3335,6 +3890,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+                 case RPC_CMD_MEMSET_TENSOR:     ok = rpc_serve<RPC_CMD_MEMSET_TENSOR>    (sock, server, &rpc_server::memset_tensor);     break;
+                 case RPC_CMD_SET_TENSOR_HASH:   ok = rpc_serve<RPC_CMD_SET_TENSOR_HASH>  (sock, server, &rpc_server::set_tensor_hash);   break;
+                 case RPC_CMD_GET_TENSOR:        ok = rpc_serve<RPC_CMD_GET_TENSOR>       (sock, server, &rpc_server::get_tensor);        break;
++                case RPC_CMD_GET_TENSOR_TOPK:   ok = rpc_serve<RPC_CMD_GET_TENSOR_TOPK>  (sock, server, &rpc_server::get_tensor_topk);   break;
+                 case RPC_CMD_GET_TENSOR_2D:     ok = rpc_serve<RPC_CMD_GET_TENSOR_2D>    (sock, server, &rpc_server::get_tensor_2d);     break;
+                 case RPC_CMD_COPY_TENSOR:       ok = rpc_serve<RPC_CMD_COPY_TENSOR>      (sock, server, &rpc_server::copy_tensor);       break;
+                 case RPC_CMD_GRAPH_RECOMPUTE:   ok = rpc_serve<RPC_CMD_GRAPH_RECOMPUTE>  (sock, server, &rpc_server::graph_recompute);   break;
+@@ -3354,6 +3910,21 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
          if (!ok) {
              return;
          }
@@ -794,7 +1557,7 @@ index 647b208..d76684f 100644
      }
  }
  
-@@ -3494,6 +3679,10 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
+@@ -3494,6 +4065,10 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
                      struct ggml_threadpool_params ttp = ggml_threadpool_params_default((int) n_threads);
                      const char * poll_env = std::getenv("GGML_RPC_POLL");
                      ttp.poll = poll_env ? (uint32_t) std::clamp(atoi(poll_env), 0, 100) : 50U;
@@ -805,3 +1568,21 @@ index 647b208..d76684f 100644
                      const char * strict_env = std::getenv("GGML_RPC_STRICT_CPU");
                      ttp.strict_cpu = strict_env && atoi(strict_env) != 0;
                      std::string cpu_desc = "default";
+@@ -3620,7 +4195,7 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
+     {
+         std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
+         for (int i = 0; i < graph->n_nodes; i++) {
+-            keys[i] = op_layout_key(graph->nodes[i]);
++            keys[i] = supports_op_layout_key(graph->nodes[i]);
+             all_cached = all_cached && ctx->supports_op_cache.count(keys[i]) > 0;
+         }
+     }
+@@ -3644,7 +4219,7 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
+         return false;
+     }
+     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
+-    const uint64_t key = op_layout_key(op);
++    const uint64_t key = supports_op_layout_key(op);
+     {
+         std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
+         auto it = ctx->supports_op_cache.find(key);

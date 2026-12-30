@@ -333,7 +333,7 @@ class BenchLlamaServer:
             "off",
         ] + self.args_list
         self.proc = subprocess.Popen(cmd, stdout=self.log_fh, stderr=subprocess.STDOUT, env=env)
-        deadline = time.time() + 140
+        deadline = time.time() + 300
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 self.log_fh.flush()
@@ -397,6 +397,11 @@ def run_completion(port, prompt, max_tokens=128, slot_id=0):
     wall_s = time.time() - t0
     timings = res.get("timings", {})
     usage = res.get("usage", {})
+    text = ""
+    try:
+        text = res["choices"][0]["message"]["content"]
+    except Exception:
+        pass
     return {
         "prompt_n": timings.get("prompt_n", usage.get("prompt_tokens", 0)),
         "prompt_ms": timings.get("prompt_ms", 0.0),
@@ -407,6 +412,7 @@ def run_completion(port, prompt, max_tokens=128, slot_id=0):
         "draft_n": timings.get("draft_n", 0),
         "draft_accepted": timings.get("draft_n_accepted", 0),
         "wall_s": round(wall_s, 3),
+        "text_sha16": __import__("hashlib").sha256(text.encode("utf-8")).hexdigest()[:16],
     }
 
 
@@ -684,9 +690,94 @@ def run_stage5_regression(nodes, out_json, max_tokens_per_turn=512):
     return summary
 
 
+def run_round2_ab(nodes, out_json):
+    """Isolated A/B benchmark of Dense Work-Stealing + Adaptive Spin, Top-K Logits, and Cached MTP."""
+    unload_prod_35b()
+    ensure_phone_bundle(nodes)
+    rpc_csv = ",".join(f"{n['rndis_ip']}:50052" for n in nodes)
+
+    restart_phone_rpc(
+        nodes,
+        threads=6,
+        poll=50,
+        spin_ms=110,
+        cpumask="auto",
+        strict_cpu=0,
+        prio=0,
+        rpc_profile=0,
+        moe_profile=0,
+    )
+
+    cases = [
+        (
+            "A0_dense_ws_adapt_spin_no_topk",
+            ["--fit", "off", "-ngl", "99", "--tensor-split", "15,15,10"],
+            {"GGML_RPC_LOGITS_TOPK": "0", "GGML_RPC_GRAPH_HASH_CACHE": "1"},
+        ),
+        (
+            "A1_topk_1024_no_mtp",
+            ["--fit", "off", "-ngl", "99", "--tensor-split", "15,15,10"],
+            {"GGML_RPC_LOGITS_TOPK": "1024", "GGML_RPC_GRAPH_HASH_CACHE": "1"},
+        ),
+        (
+            "A2_topk_1024_mtp_graph_cached",
+            ["--fit", "off", "-ngl", "99", "--tensor-split", "15,15,11", "--spec-type", "draft-mtp", "--spec-draft-n-max", "1"],
+            {"GGML_RPC_LOGITS_TOPK": "1024", "GGML_RPC_GRAPH_HASH_CACHE": "1"},
+        ),
+        (
+            "A3_topk_1024_trace_verify",
+            ["--fit", "off", "-ngl", "99", "--tensor-split", "15,15,10"],
+            {"GGML_RPC_LOGITS_TOPK": "1024", "GGML_RPC_GRAPH_HASH_CACHE": "1", "GGML_RPC_PROFILE": "1", "GGML_RPC_PROFILE_EVERY": "40"},
+        ),
+        (
+            "A4_mtp_cached_trace_verify",
+            ["--fit", "off", "-ngl", "99", "--tensor-split", "15,15,11", "--spec-type", "draft-mtp", "--spec-draft-n-max", "1"],
+            {"GGML_RPC_LOGITS_TOPK": "1024", "GGML_RPC_GRAPH_HASH_CACHE": "1", "GGML_RPC_PROFILE": "1", "GGML_RPC_PROFILE_EVERY": "40"},
+        ),
+    ]
+
+    out_rows = []
+    for name, flags, env_ex in cases:
+        is_trace = env_ex.get("GGML_RPC_PROFILE") == "1"
+        n_tok = 90 if is_trace else 140
+        print(f"\n[Round2 A/B] Running {name} (env={env_ex})...")
+        log_file = f"/tmp/allm_r2_{name}.log"
+        with BenchLlamaServer(["--rpc", rpc_csv] + flags, env_extra=env_ex, log_path=log_file):
+            run_completion(BENCH_PORT, "請簡答：台灣最高的山是什麼？", max_tokens=16)
+            c1 = run_completion(BENCH_PORT, PROMPT_MIXED, max_tokens=n_tok)
+            c2 = run_completion(BENCH_PORT, PROMPT_LONG_REGRESSION[0], max_tokens=n_tok) if not is_trace else c1
+            therms = sample_phone_thermals(nodes)
+        host_text = Path(log_file).read_text(errors="replace")
+        host_prof = parse_json_tag_lines(host_text, "[RPC-PROF-HOST]") if is_trace else []
+        avg_tg = round((c1["tg_tok_s"] + c2["tg_tok_s"]) / 2.0, 3)
+        avg_pp = round((c1["pp_tok_s"] + c2["pp_tok_s"]) / 2.0, 3)
+        print(
+            f"  -> {name}: avg_tg={avg_tg:.2f} tok/s (p1={c1['tg_tok_s']:.2f} sha={c1['text_sha16']} "
+            f"MTP={c1['draft_accepted']}/{c1['draft_n']}, p2={c2['tg_tok_s']:.2f} sha={c2['text_sha16']} "
+            f"MTP={c2['draft_accepted']}/{c2['draft_n']}), avg_pp={avg_pp:.2f} tok/s | {[t['status'] for t in therms]}"
+        )
+        out_rows.append(
+            {
+                "name": name,
+                "flags": flags,
+                "env": env_ex,
+                "avg_tg_tok_s": avg_tg,
+                "avg_pp_tok_s": avg_pp,
+                "run_mixed": c1,
+                "run_tech": c2,
+                "thermals": therms,
+                "host_rpc_prof": host_prof,
+            }
+        )
+
+    Path(out_json).write_text(json.dumps({"round2_ab": out_rows}, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"[Round2 A/B] Saved -> {out_json}")
+    return out_rows
+
+
 def main():
     ap = argparse.ArgumentParser(description="ALLM 5-Stage Profiler & Optimizer")
-    ap.add_argument("--mode", required=True, choices=["trace", "placement", "threadpool", "regression"])
+    ap.add_argument("--mode", required=True, choices=["trace", "placement", "threadpool", "regression", "round2-ab"])
     ap.add_argument("--out", default="/tmp/allm_profile_out.json")
     ap.add_argument("--placement-flags", default="--fit on --fit-target 3800,3800,3800")
     ap.add_argument("--max-tokens", type=int, default=512)
@@ -706,6 +797,8 @@ def main():
         run_stage4_threadpool(nodes, pflags, args.out)
     elif args.mode == "regression":
         run_stage5_regression(nodes, args.out, max_tokens_per_turn=args.max_tokens)
+    elif args.mode == "round2-ab":
+        run_round2_ab(nodes, args.out)
 
 
 if __name__ == "__main__":
