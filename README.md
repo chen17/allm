@@ -217,6 +217,7 @@ The browser page also stops fetching while its tab is hidden. Measured on 3 phon
 - [`scripts/dashboard.py`](scripts/dashboard.py) — Live web dashboard for phones, models, requests and host load.
 - [`scripts/allm-mcp.py`](scripts/allm-mcp.py) — Zero-dependency MCP stdio server (`allm_chat`, `allm_models`) for Antigravity CLI and other MCP clients.
 - [`scripts/optimize-phone.sh`](scripts/optimize-phone.sh) / [`scripts/restore-phone.sh`](scripts/restore-phone.sh) — Reversible non-root Android debloat & restore scripts.
+- [`scripts/tune-host.sh`](scripts/tune-host.sh) — Optional one-time Linux host `systemd-networkd` (`Driver=rndis_host` route/DNS isolation, `RequiredForOnline=no`) and low-latency USB RNDIS TCP `sysctl` setup (`tcp_slow_start_after_idle=0`, `busy_poll=50`).
 - [`bench/spec_bench.py`](bench/spec_bench.py) — Starts a temporary `llama-server` per config and measures prefill/decode speed and draft acceptance (used for the speculative decoding experiments).
 - [`patches/rpc-kleidiai-repack.patch`](patches/rpc-kleidiai-repack.patch) — Server-side lazy weight repacking in `ggml-rpc.cpp` enabling ARM KleidiAI (`I8MM`) and `CPU_REPACK` (`I8MM` 8×8/4×8, including 3D `MUL_MAT_ID` MoE experts) over RPC without heap corruption or wire-protocol changes.
 - [`patches/vulkan-qualcomm-mmvq.patch`](patches/vulkan-qualcomm-mmvq.patch) — 1-line `ggml-vulkan.cpp` patch enabling Qualcomm `int dot` MMVQ to avoid Adreno 830 `mul_mat_vec_q4_k` pipeline creation failures.
