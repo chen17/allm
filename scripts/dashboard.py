@@ -123,6 +123,9 @@ class Collector:
         self.log_offset = 0
         self.log_inode = None
         self.pending = {}
+        self.port_models = {}
+        self.live_gen = {}
+        self.tg_hist = deque(maxlen=HISTORY)
         self.requests = deque(maxlen=60)
         self.totals = {"gen_tokens": 0, "prompt_tokens": 0, "requests": 0}
         self.snapshot = {
@@ -133,6 +136,8 @@ class Collector:
             "proxy": {"inflight": 0, "total": 0, "errors": 0},
             "recent_http": [],
             "recent_gen": [],
+            "live_gen": [],
+            "tg_hist": [],
             "totals": dict(self.totals),
             "cluster": {"phones_online": 0, "rpc_running": 0, "mem_total_kb": 0, "mem_avail_kb": 0, "rss_kb": 0},
         }
@@ -311,10 +316,43 @@ class Collector:
         return []
 
     # ---------- server.log ----------
+    RE_SPAWN = re.compile(r"spawning server instance with name=(\S+)\s+on port\s+(\d+)")
+    RE_PP_LIVE = re.compile(r"prompt processing,\s*n_tokens =\s*(\d+),\s*progress =\s*([\d.]+),\s*t =\s*[\d.]+ s /\s*([\d.]+) tokens per second")
+    RE_TG_LIVE = re.compile(r"n_gen =\s*(\d+),\s*tg =\s*([\d.]+) t/s,\s*tg_3s =\s*([\d.]+) t/s")
     RE_PROMPT = re.compile(r"prompt eval time =\s*([\d.]+) ms /\s*(\d+) tokens.*?([\d.]+) tokens per second")
     RE_EVAL = re.compile(r"(?<!prompt )eval time =\s*([\d.]+) ms /\s*(\d+) (?:tokens|runs).*?([\d.]+) tokens per second")
     RE_DRAFT = re.compile(r"draft acceptance = ([\d.]+)")
+    RE_STOP = re.compile(r"stop processing:")
     RE_CHILD = re.compile(r"^\[(\d+)\]")
+
+    def extract_model_by_port(self, models_json):
+        mapping = dict(self.port_models)
+        for m in (models_json or {}).get("data", []):
+            args = (m.get("status") or {}).get("args") or []
+            if "--port" in args:
+                idx = args.index("--port")
+                if idx + 1 < len(args) and args[idx + 1] != "0":
+                    mapping[args[idx + 1]] = m.get("id")
+        self.port_models.update(mapping)
+        return mapping
+
+    def resolve_model_name(self, key, model_by_port):
+        if key in model_by_port:
+            return model_by_port[key]
+        if key in self.port_models:
+            return self.port_models[key]
+        return self.snapshot.get("loaded_model")
+
+    def active_live_list(self):
+        now = time.time()
+        out = []
+        for k, v in list(self.live_gen.items()):
+            if now - v.get("ts", 0) > 120:
+                self.live_gen.pop(k, None)
+            else:
+                out.append(dict(v))
+        out.sort(key=lambda x: x.get("ts", 0), reverse=True)
+        return out
 
     def tail_log(self, model_by_port):
         try:
@@ -323,6 +361,8 @@ class Collector:
             return
         if self.log_inode != st.st_ino or st.st_size < self.log_offset:
             self.log_inode, self.log_offset = st.st_ino, 0
+            self.live_gen.clear()
+            self.pending.clear()
         if st.st_size == self.log_offset:
             return
         with open(SERVER_LOG, "r", errors="replace") as f:
@@ -331,12 +371,56 @@ class Collector:
             self.log_offset = f.tell()
         now = time.time()
         for line in data.splitlines():
+            ms = self.RE_SPAWN.search(line)
+            if ms:
+                self.port_models[ms.group(2)] = ms.group(1)
+                model_by_port[ms.group(2)] = ms.group(1)
+                continue
             m = self.RE_CHILD.match(line)
             key = m.group(1) if m else "main"
+            mname = self.resolve_model_name(key, model_by_port)
+
+            mpl = self.RE_PP_LIVE.search(line)
+            if mpl:
+                self.live_gen[key] = {
+                    "key": key,
+                    "model": mname,
+                    "phase": "pp",
+                    "prompt_n": int(mpl.group(1)),
+                    "progress": float(mpl.group(2)),
+                    "pp_tps": float(mpl.group(3)),
+                    "ts": now,
+                }
+                continue
+
+            mtl = self.RE_TG_LIVE.search(line)
+            if mtl:
+                tg_avg = float(mtl.group(2))
+                tg_3s = float(mtl.group(3))
+                cur = self.live_gen.get(key, {})
+                p_info = self.pending.get(key, {})
+                cur.update({
+                    "key": key,
+                    "model": mname,
+                    "phase": "tg",
+                    "prompt_n": p_info.get("prompt_n", cur.get("prompt_n")),
+                    "pp_tps": p_info.get("pp_tps", cur.get("pp_tps")),
+                    "gen_n": int(mtl.group(1)),
+                    "tg_tps": tg_avg,
+                    "tg_3s_tps": tg_3s,
+                    "ts": now,
+                })
+                self.live_gen[key] = cur
+                self.tg_hist.append(round(tg_3s if tg_3s > 0 else tg_avg, 2))
+                continue
+
             mp = self.RE_PROMPT.search(line)
             if mp:
-                self.pending[key] = {"prompt_ms": float(mp.group(1)), "prompt_n": int(mp.group(2)),
-                                     "pp_tps": float(mp.group(3))}
+                pp_n = int(mp.group(2))
+                pp_s = float(mp.group(3))
+                self.pending[key] = {"prompt_ms": float(mp.group(1)), "prompt_n": pp_n, "pp_tps": pp_s}
+                if key in self.live_gen:
+                    self.live_gen[key].update({"prompt_n": pp_n, "pp_tps": pp_s, "model": mname, "ts": now})
                 continue
             md = self.RE_DRAFT.search(line)
             if md and key in self.pending:
@@ -345,13 +429,21 @@ class Collector:
             me = self.RE_EVAL.search(line)
             if me:
                 rec = self.pending.pop(key, {})
+                prev_live = self.live_gen.pop(key, {})
+                if "prompt_n" not in rec and prev_live.get("prompt_n"):
+                    rec["prompt_n"] = prev_live["prompt_n"]
+                    rec["pp_tps"] = prev_live.get("pp_tps")
+                tg_val = float(me.group(3))
                 rec.update({"gen_ms": float(me.group(1)), "gen_n": int(me.group(2)),
-                            "tg_tps": float(me.group(3)), "ts": now,
-                            "model": model_by_port.get(key) or self.snapshot.get("loaded_model")})
+                            "tg_tps": tg_val, "ts": now, "model": mname})
                 self.requests.appendleft(rec)
+                self.tg_hist.append(round(tg_val, 2))
                 self.totals["gen_tokens"] += rec["gen_n"]
                 self.totals["prompt_tokens"] += rec.get("prompt_n", 0)
                 self.totals["requests"] += 1
+                continue
+            if self.RE_STOP.search(line):
+                self.live_gen.pop(key, None)
 
     # ---------- main loop ----------
     def poll(self, poll_phones=True):
@@ -393,17 +485,14 @@ class Collector:
         model_list = [{"id": m.get("id"), "status": (m.get("status") or {}).get("value")}
                       for m in models.get("data", [])]
         loaded = [m["id"] for m in model_list if m["status"] == "loaded"]
-        model_by_port = {}
-        for m in models.get("data", []):
-            args = (m.get("status") or {}).get("args") or []
-            if "--port" in args:
-                model_by_port[args[args.index("--port") + 1]] = m.get("id")
+        model_by_port = self.extract_model_by_port(models)
         proxy = http_json(f"http://127.0.0.1:{PROXY_PORT}/_proxy/stats") or {}
         with self.lock:
             host = {k: v for k, v in (self.snapshot.get("host") or {}).items() if k != "hist_cpu"}
             self.snapshot["loaded_model"] = loaded[0] if loaded else None
             self.snapshot["loaded_models"] = loaded
         self.tail_log(model_by_port)
+        live_list = self.active_live_list() if (proxy.get("inflight") or 0) > 0 else []
 
         snap = {
             "ts": time.time(),
@@ -415,6 +504,8 @@ class Collector:
             "proxy": {k: proxy.get(k) for k in ("inflight", "total", "errors", "by_path", "started")},
             "recent_http": (proxy.get("recent") or [])[:15],
             "recent_gen": list(self.requests)[:30],
+            "live_gen": live_list,
+            "tg_hist": list(self.tg_hist),
             "totals": dict(self.totals),
             "cluster": {
                 "phones_online": sum(1 for p in phones if p.get("online")),
@@ -431,11 +522,13 @@ class Collector:
         """Cheap tier: proxy stats, backend model status, log tail, host load. No adb."""
         models = http_json(f"http://127.0.0.1:{BACKEND_PORT}/v1/models") or {}
         loaded = [m.get("id") for m in models.get("data", []) if (m.get("status") or {}).get("value") == "loaded"]
+        model_by_port = self.extract_model_by_port(models)
         proxy = http_json(f"http://127.0.0.1:{PROXY_PORT}/_proxy/stats") or {}
         with self.lock:
             self.snapshot["loaded_model"] = loaded[0] if loaded else None
             self.snapshot["loaded_models"] = loaded
-        self.tail_log({})
+        self.tail_log(model_by_port)
+        live_list = self.active_live_list() if (proxy.get("inflight") or 0) > 0 else []
         host = self.host_stats()
         self.host_hist.append(host.get("cpu_pct") or 0)
         with self.lock:
@@ -445,6 +538,8 @@ class Collector:
                 "proxy": {k: proxy.get(k) for k in ("inflight", "total", "errors", "by_path", "started")},
                 "recent_http": (proxy.get("recent") or [])[:15],
                 "recent_gen": list(self.requests)[:30],
+                "live_gen": live_list,
+                "tg_hist": list(self.tg_hist),
                 "totals": dict(self.totals),
             })
         return proxy
@@ -457,6 +552,10 @@ class Collector:
         return time.time() - last < ACTIVE_HOLD_S
 
     def run(self):
+        try:
+            self.poll_local()
+        except Exception:
+            pass
         last_phone_poll = 0.0
         while True:
             viewer = ALWAYS_ON or (time.time() - self.last_view) < VIEWER_TIMEOUT_S
@@ -532,7 +631,7 @@ th{color:var(--mut);font-weight:500}.two{display:grid;grid-template-columns:1fr 
   <div class="kpis" id="kpis"></div>
   <div class="phones" id="phones"></div>
   <div class="two">
-    <div class="card"><div class="row"><b>生成速度（最近請求）</b><span class="mut">tok/s</span></div><canvas id="tgChart" style="height:120px"></canvas></div>
+    <div class="card"><div class="row"><b>生成速度（最近請求）</b><span class="mut" id="tgTxt">—</span></div><canvas id="tgChart" style="height:120px"></canvas></div>
     <div class="card"><div class="row"><b>AMD 主機（只負責系統）</b><span class="mut" id="hostTxt"></span></div><canvas id="hostChart" style="height:120px"></canvas></div>
   </div>
   <div class="two">
@@ -545,27 +644,51 @@ const $=id=>document.getElementById(id);
 const gb=kb=>(kb/1048576).toFixed(1);
 const t=ts=>new Date(ts*1000).toLocaleTimeString();
 const col=(v,w,b)=>v==null?'var(--mut)':v>=b?'var(--bad)':v>=w?'var(--warn)':'var(--ok)';
-function spark(c,data,max,color){const r=c.getBoundingClientRect(),d=devicePixelRatio||1;c.width=r.width*d;c.height=r.height*d;
- const g=c.getContext('2d');g.scale(d,d);g.clearRect(0,0,r.width,r.height);if(!data.length)return;
- const m=max||Math.max(1,...data);g.strokeStyle=color;g.fillStyle=color+'33';g.lineWidth=1.5;g.beginPath();
- data.forEach((v,i)=>{const x=data.length<2?0:i*(r.width/(data.length-1)),y=r.height-2-(v/m)*(r.height-4);i?g.lineTo(x,y):g.moveTo(x,y)});
- g.stroke();g.lineTo(r.width,r.height);g.lineTo(0,r.height);g.closePath();g.fill();}
+function spark(c,data,max,color,withLabels){const r=c.getBoundingClientRect(),d=devicePixelRatio||1;c.width=r.width*d;c.height=r.height*d;
+ const g=c.getContext('2d');g.scale(d,d);g.clearRect(0,0,r.width,r.height);if(!data.length){
+  if(withLabels){g.fillStyle='#8b949e';g.font='12px -apple-system,Segoe UI,sans-serif';g.fillText('尚無生成速度資料',12,r.height/2+4);}return;}
+ const rawMax=Math.max(...data), m=max||Math.max(1,rawMax*1.15);
+ const padL=withLabels?42:0, padT=withLabels?10:2, padB=withLabels?14:2, w=Math.max(10,r.width-padL-6), h=Math.max(10,r.height-padT-padB);
+ if(withLabels){
+  g.strokeStyle='#30363d';g.lineWidth=1;g.setLineDash([3,3]);
+  [0,0.5,1].forEach(f=>{const y=padT+(1-f)*h;g.beginPath();g.moveTo(padL,y);g.lineTo(padL+w,y);g.stroke()});
+  g.setLineDash([]);g.fillStyle='#8b949e';g.font='11px -apple-system,Segoe UI,monospace';g.textAlign='right';
+  g.fillText(m.toFixed(1),padL-6,padT+4);g.fillText((m/2).toFixed(1),padL-6,padT+h/2+4);g.fillText('0',padL-6,padT+h+3);g.textAlign='left';
+ }
+ const pts=data.length===1?[[padL,padT+h-(data[0]/m)*h],[padL+w,padT+h-(data[0]/m)*h]]:
+  data.map((v,i)=>[padL+i*(w/(data.length-1)),padT+h-(v/m)*h]);
+ g.strokeStyle=color;g.fillStyle=color+'33';g.lineWidth=1.8;g.beginPath();
+ pts.forEach(([x,y],i)=>i?g.lineTo(x,y):g.moveTo(x,y));g.stroke();
+ g.lineTo(pts[pts.length-1][0],padT+h);g.lineTo(pts[0][0],padT+h);g.closePath();g.fill();
+ if(withLabels){
+  const [lx,ly]=pts[pts.length-1], lv=data[data.length-1];
+  g.fillStyle=color;g.beginPath();g.arc(lx,ly,3.5,0,Math.PI*2);g.fill();
+  const lbl=`${lv.toFixed(2)} tok/s`;g.font='bold 11px -apple-system,Segoe UI,monospace';
+  const tw=g.measureText(lbl).width+10, bx=Math.max(padL+2,Math.min(lx-tw-6,padL+w-tw)), by=Math.max(padT+2,Math.min(ly-18,padT+h-18));
+  g.fillStyle='#0d1117cc';g.strokeStyle=color;g.lineWidth=1;g.beginPath();if(g.roundRect)g.roundRect(bx,by,tw,16,4);else g.rect(bx,by,tw,16);g.fill();g.stroke();
+  g.fillStyle='#e6edf3';g.fillText(lbl,bx+5,by+12);
+ }}
 function bar(p,c){return `<div class="bar"><i style="width:${Math.min(100,Math.max(0,p||0))}%;background:${c||'var(--acc)'}"></i></div>`}
 async function tick(){
  let s;try{s=await (await fetch('stats.json',{cache:'no-store'})).json()}catch(e){$('status').textContent='dashboard 離線';return}
  $('clock').textContent=new Date().toLocaleString();
  const proxy=s.proxy||{}, host=s.host||{}, c=s.cluster||{}, totals=s.totals||{gen_tokens:0};
- const busy=(proxy.inflight||0)>0, last=(s.recent_gen||[])[0]||{};
+ const busy=(proxy.inflight||0)>0, live=(s.live_gen||[])[0]||null, last=(s.recent_gen||[])[0]||{};
  $('status').innerHTML=`<span class="dot" style="background:${host.llama_server?(busy?'var(--warn)':'var(--ok)'):'var(--bad)'}"></span>`+
    (host.llama_server?(busy?`生成中（${proxy.inflight} 個請求）`:'閒置'):'llama-server 未執行')+
    (s.power?` · <span class="mut">省電模式：${{active:'快速',idle:'慢速',paused:'暫停'}[s.power.mode]||s.power.mode}`+
      `${s.power.phone_poll_s?`（手機每 ${s.power.phone_poll_s}s）`:''} · adb ${s.power.adb_calls_last_min}/分</span>`:'');
  const lm=s.loaded_models&&s.loaded_models.length?s.loaded_models:(s.loaded_model?[s.loaded_model]:[]);
  const lmHtml=lm.length>1?`<span style="font-size:13px;line-height:1.35;display:block">${lm.join('<br>')}</span>`:(lm[0]||'—');
+ const kpiTgLbl=live&&live.tg_tps?'即時生成 (進行中)':'上次生成';
+ const kpiTgVal=live&&live.tg_tps?`${(live.tg_3s_tps||live.tg_tps).toFixed(2)} tok/s`:(last.tg_tps?`${last.tg_tps.toFixed(2)} tok/s`:'—');
+ const kpiPpLbl=live&&live.phase==='pp'&&live.pp_tps?'即時 Prompt (進行中)':'上次 Prompt';
+ const kpiPpVal=live&&live.pp_tps?`${live.pp_tps.toFixed(1)} tok/s`:(last.pp_tps?`${last.pp_tps.toFixed(1)} tok/s`:'—');
+ const liveTokAdd=live&&live.gen_n?live.gen_n:0;
  const k=[[`常駐模型 (${lm.length})`,lmHtml],["在線手機 / RPC",`${c.phones_online??0} / ${c.rpc_running??0}`],
   ["叢集記憶體使用",`${gb(c.rss_kb||0)} / ${gb(c.mem_total_kb||0)} GB`],["剩餘可用",`${gb(c.mem_avail_kb||0)} GB`],
-  ["上次生成",last.tg_tps?`${last.tg_tps.toFixed(2)} tok/s`:'—'],["上次 Prompt",last.pp_tps?`${last.pp_tps.toFixed(1)} tok/s`:'—'],
-  ["累計生成 tokens",(totals.gen_tokens||0).toLocaleString()],["API 請求 / 錯誤",`${proxy.total??0} / ${proxy.errors??0}`]];
+  [kpiTgLbl,kpiTgVal],[kpiPpLbl,kpiPpVal],
+  ["累計生成 tokens",((totals.gen_tokens||0)+liveTokAdd).toLocaleString()],["API 請求 / 錯誤",`${proxy.total??0} / ${proxy.errors??0}`]];
  $('kpis').innerHTML=k.map(([l,v])=>`<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div></div>`).join('');
  $('phones').innerHTML=s.phones.map((p,i)=>{if(!p.online)return `<div class="card ph"><h3>${p.label}<span class="tag off">離線</span></h3></div>`;
   const memUsed=100*(1-p.mem_avail_kb/p.mem_total_kb);
@@ -579,12 +702,30 @@ async function tick(){
    <div class="row"><span>溫度 CPU / GPU / 電池</span><span style="color:${col(p.cpu_temp,70,85)}">${p.cpu_temp??'—'}° / ${p.gpu_temp??'—'}° / ${p.batt_temp??'—'}°</span></div>
    <div class="row"><span>電量</span><span>${p.battery??'—'}% ${p.charging?'⚡':''}</span></div>
    <div class="row"><span>USB 流量 ↑手機→主機 / ↓主機→手機</span><span>${p.net_up_kbs??'—'} / ${p.net_down_kbs??'—'} KB/s</span></div></div>`}).join('');
- s.phones.forEach((p,i)=>{const c=$('pc'+i);if(c)spark(c,p.hist_cpu||[],100,'#58a6ff')});
- const tg=(s.recent_gen||[]).slice().reverse().map(r=>r.tg_tps||0);spark($('tgChart'),tg,0,'#3fb950');
- spark($('hostChart'),s.host.hist_cpu||[],100,'#d29922');
+ s.phones.forEach((p,i)=>{const c=$('pc'+i);if(c)spark(c,p.hist_cpu||[],100,'#58a6ff',false)});
+ const reqTg=(s.recent_gen||[]).slice().reverse().map(r=>r.tg_tps||0).filter(v=>v>0);
+ const histTg=(s.tg_hist||[]).filter(v=>v>0);
+ const tgSeries=histTg.length>=reqTg.length?histTg:reqTg;
+ spark($('tgChart'),tgSeries,0,'#3fb950',true);
+ if(live&&live.tg_tps){
+  const maxAll=Math.max(live.tg_3s_tps||0,live.tg_tps,...tgSeries);
+  $('tgTxt').innerHTML=`<span style="color:var(--ok);font-weight:600">⚡ 即時 ${(live.tg_3s_tps||live.tg_tps).toFixed(2)} tok/s</span> · 本輪均 ${live.tg_tps.toFixed(2)}（已生 ${live.gen_n||0} tok）· 峰值 ${maxAll.toFixed(2)} tok/s`;
+ }else if(live&&live.phase==='pp'){
+  const prevTxt=reqTg.length?` · 上輪 tg ${reqTg[reqTg.length-1].toFixed(2)} tok/s`:'';
+  $('tgTxt').innerHTML=`<span style="color:var(--warn);font-weight:600">⚡ Prompt 處理中 ${live.pp_tps?.toFixed(1)||'—'} tok/s（${Math.round((live.progress||0)*100)}%）</span>${prevTxt}`;
+ }else if(reqTg.length){
+  const latest=reqTg[reqTg.length-1], avg=reqTg.reduce((a,b)=>a+b,0)/reqTg.length, mx=Math.max(...reqTg);
+  $('tgTxt').innerHTML=`<span style="color:var(--ok);font-weight:600">最新 ${latest.toFixed(2)} tok/s</span> · 平均 ${avg.toFixed(2)} · 最高 ${mx.toFixed(2)} tok/s（${reqTg.length} 筆）`;
+ }else{
+  $('tgTxt').textContent='尚無請求紀錄';
+ }
+ spark($('hostChart'),s.host.hist_cpu||[],100,'#d29922',false);
  $('hostTxt').textContent=`CPU ${s.host.cpu_pct??'—'}% · RAM 剩 ${gb(s.host.mem_avail_kb)} / ${gb(s.host.mem_total_kb)} GB · load ${s.host.load.join(' ')}`;
- $('gen').innerHTML=(s.recent_gen||[]).slice(0,12).map(r=>`<tr><td>${t(r.ts)}</td><td>${r.model||'—'}</td><td>${r.prompt_n??'—'}</td><td>${r.gen_n}</td>
-   <td>${r.pp_tps?.toFixed(1)??'—'}</td><td><b>${r.tg_tps?.toFixed(2)}</b></td><td>${r.draft_accept!=null?(r.draft_accept*100).toFixed(0)+'%':'—'}</td></tr>`).join('')||'<tr><td colspan=7 class="mut">尚無資料</td></tr>';
+ const liveRows=(s.live_gen||[]).map(r=>`<tr style="background:#3fb95014"><td><span style="color:var(--warn)">⚡ 進行中</span></td><td>${r.model||'—'}</td><td>${r.prompt_n??'—'}</td><td>${r.gen_n??'…'}</td>
+   <td>${r.pp_tps?.toFixed(1)??'—'}</td><td><b style="color:var(--ok)">${r.tg_tps?`${(r.tg_3s_tps||r.tg_tps).toFixed(2)} (${r.tg_tps.toFixed(2)})`:'—'}</b></td><td>—</td></tr>`).join('');
+ const doneRows=(s.recent_gen||[]).slice(0,12).map(r=>`<tr><td>${t(r.ts)}</td><td>${r.model||'—'}</td><td>${r.prompt_n??'—'}</td><td>${r.gen_n}</td>
+   <td>${r.pp_tps?.toFixed(1)??'—'}</td><td><b>${r.tg_tps?.toFixed(2)}</b></td><td>${r.draft_accept!=null?(r.draft_accept*100).toFixed(0)+'%':'—'}</td></tr>`).join('');
+ $('gen').innerHTML=(liveRows+doneRows)||'<tr><td colspan=7 class="mut">尚無資料</td></tr>';
  $('http').innerHTML=(s.recent_http||[]).slice(0,12).map(r=>`<tr><td>${t(r.ts)}</td><td>${r.client}</td><td>${r.path}</td><td>${r.model||'—'}</td>
    <td style="color:${r.status>=400||!r.status?'var(--bad)':'var(--ok)'}">${r.status||'—'}</td><td>${r.duration_s}s</td></tr>`).join('')||'<tr><td colspan=6 class="mut">尚無資料</td></tr>';
 }
