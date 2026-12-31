@@ -7,6 +7,8 @@ import datetime
 import http.client
 import json
 import os
+import queue
+import socket
 import sys
 import threading
 import time
@@ -19,6 +21,9 @@ BACKEND_PORT = int(os.environ.get("LLAMA_BACKEND_PORT", "11435"))
 LISTEN_HOST = os.environ.get("PROXY_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.environ.get("PROXY_PORT", "11434"))
 DASH_PORT = int(os.environ.get("DASH_PORT", "11500"))
+KEEPALIVE_INTERVAL_S = float(os.environ.get("PROXY_KEEPALIVE_S", "15"))
+MAX_STREAM_IDLE_S = float(os.environ.get("PROXY_STREAM_IDLE_MAX_S", "14400"))
+INFER_BACKEND_TIMEOUT_S = int(os.environ.get("PROXY_BACKEND_TIMEOUT_S", "14400"))
 
 # Request statistics exposed at /_proxy/stats for the dashboard
 INFER_PATHS = {"/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
@@ -418,6 +423,59 @@ def map_ollama_options(opts, payload):
             if k == "num_predict" and opts[k] == -1:
                 continue
             payload[dst] = opts[k]
+
+
+def _enable_client_tcp_keepalive(sock):
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except OSError:
+        pass
+
+
+def _iter_with_heartbeat(read_fn, interval_s, max_idle_s, on_heartbeat):
+    """Read from blocking `HTTPResponse` (`read1` / `readline`) in a helper thread so
+    Python's chunked-transfer & BufferedReader state is never interrupted mid-frame by
+    socket timeouts, while calling `on_heartbeat()` on the handler thread during prefill."""
+    q = queue.Queue(maxsize=64)
+    stop_evt = threading.Event()
+
+    def _reader():
+        try:
+            while not stop_evt.is_set():
+                data = read_fn()
+                q.put(("data", data))
+                if not data:
+                    break
+        except Exception as exc:
+            q.put(("err", exc))
+
+    threading.Thread(target=_reader, daemon=True).start()
+    last_backend_ts = time.monotonic()
+    try:
+        while True:
+            try:
+                kind, payload = q.get(timeout=interval_s)
+                last_backend_ts = time.monotonic()
+            except queue.Empty:
+                if time.monotonic() - last_backend_ts > max_idle_s:
+                    break
+                on_heartbeat()
+                continue
+            if kind == "err":
+                raise payload
+            if not payload:
+                break
+            yield payload
+    finally:
+        stop_evt.set()
 
 
 def backend_request(method, path, body=None, headers=None, timeout=600, host=None, port=None):
@@ -826,7 +884,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                     "POST",
                     "/v1/chat/completions",
                     body=json.dumps(oai_req).encode("utf-8"),
-                    timeout=600,
+                    timeout=INFER_BACKEND_TIMEOUT_S,
                 )
             except Exception as e:
                 lease.ok = False
@@ -892,16 +950,34 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(f"{len(line):x}\r\n".encode("ascii") + line + b"\r\n")
                 self.wfile.flush()
 
+            def write_ndjson_heartbeat():
+                if is_generate:
+                    hb = {"model": orig_model, "created_at": utc_now_iso(), "response": "", "done": False}
+                else:
+                    hb = {"model": orig_model, "created_at": utc_now_iso(), "message": {"role": "assistant", "content": ""}, "done": False}
+                write_ndjson(hb)
+
+            _enable_client_tcp_keepalive(self.connection)
+
             prompt_tokens = 0
             completion_tokens = 0
             finish_reason = "stop"
+            last_client_ts = time.monotonic()
+
+            def _ollama_hb():
+                nonlocal last_client_ts
+                write_ndjson_heartbeat()
+                last_client_ts = time.monotonic()
+
             try:
-                while True:
-                    raw_line = resp.readline()
-                    if not raw_line:
-                        break
+                for raw_line in _iter_with_heartbeat(
+                    resp.readline, KEEPALIVE_INTERVAL_S, MAX_STREAM_IDLE_S, _ollama_hb
+                ):
+                    now_m = time.monotonic()
                     line = raw_line.decode("utf-8", "replace").strip()
                     if not line.startswith("data:"):
+                        if now_m - last_client_ts >= KEEPALIVE_INTERVAL_S:
+                            _ollama_hb()
                         continue
                     payload = line[5:].strip()
                     if payload == "[DONE]":
@@ -938,6 +1014,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                                 msg_obj["thinking"] = thinking
                             chunk = {"model": orig_model, "created_at": utc_now_iso(), "message": msg_obj, "done": False}
                         write_ndjson(chunk)
+                        last_client_ts = time.monotonic()
 
                 lease.record_metrics(completion_tokens=completion_tokens)
                 total_ns = int((time.monotonic() - t0) * 1e9)
@@ -958,7 +1035,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                 write_ndjson(final)
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-            except BrokenPipeError:
+            except (BrokenPipeError, ConnectionResetError):
                 pass
             finally:
                 conn.close()
@@ -970,7 +1047,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         inp = req.get("input", req.get("prompt", ""))
         oai_req = {"model": resolve_model(orig_model), "input": inp}
         ensure_rpc_pool_ready(oai_req["model"])
-        conn, resp = backend_request("POST", "/v1/embeddings", body=json.dumps(oai_req).encode("utf-8"))
+        conn, resp = backend_request("POST", "/v1/embeddings", body=json.dumps(oai_req).encode("utf-8"), timeout=INFER_BACKEND_TIMEOUT_S)
         raw = resp.read().decode("utf-8", "replace")
         conn.close()
         if resp.status != 200:
@@ -1019,9 +1096,13 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
         if body is not None:
             fwd_headers["Content-Length"] = str(len(body))
 
+        req_path_only = urlsplit(target_path).path
+        is_responses_api = req_path_only.startswith("/v1/responses")
+        req_timeout = INFER_BACKEND_TIMEOUT_S if is_infer_post else 900
+
         with _SchedLease(routed_model if is_infer_post else None, pre_acquired=sched_pre_acquired) as lease:
             try:
-                conn, resp = backend_request(self.command, target_path, body=body, headers=fwd_headers, timeout=900, port=port)
+                conn, resp = backend_request(self.command, target_path, body=body, headers=fwd_headers, timeout=req_timeout, port=port)
             except Exception as e:
                 lease.ok = False
                 return self._send_json(502, {"error": f"Backend unreachable: {e}"})
@@ -1054,42 +1135,57 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
                     self.wfile.write(data)
                 self.wfile.flush()
 
-            if is_sse and conn.sock is not None:
-                conn.sock.settimeout(15.0)
+            # For OpenAI /v1/responses (Codex), SSE comment lines (`: keepalive`) are discarded inside
+            # eventsource-stream without waking stream.next(), which triggers `idle timeout waiting for SSE`
+            # during multi-minute prefill. Emit a typed `response.in_progress` data event instead, which is
+            # explicitly handled as a no-op by codex-rs & OpenAI Responses SDKs while resetting SSE event timers.
+            sse_heartbeat = (
+                b'event: response.in_progress\ndata: {"type":"response.in_progress"}\n\n'
+                if is_responses_api
+                else b": keepalive\n\n"
+            )
+            if is_sse:
+                _enable_client_tcp_keepalive(self.connection)
 
             non_sse_buf = bytearray() if (is_infer_post and not is_sse and resp.status == 200) else None
+            last_sse_event_ts = time.monotonic()
+
+            def _sse_hb():
+                nonlocal last_sse_event_ts
+                _write_chunk(sse_heartbeat)
+                last_sse_event_ts = time.monotonic()
+
             try:
-                idle_waits = 0
-                while True:
-                    try:
-                        chunk = resp.read1(8192)
-                        idle_waits = 0
-                    except TimeoutError:
-                        if not is_sse:
-                            raise
-                        idle_waits += 1
-                        if idle_waits > 60:  # 15 min max
-                            break
-                        _write_chunk(b": keepalive\n\n")
-                        continue
-                    if not chunk:
-                        break
+                chunk_iter = (
+                    _iter_with_heartbeat(lambda: resp.read1(8192), KEEPALIVE_INTERVAL_S, MAX_STREAM_IDLE_S, _sse_hb)
+                    if is_sse
+                    else iter(lambda: resp.read1(8192), b"")
+                )
+                for chunk in chunk_iter:
+                    now_m = time.monotonic()
                     if non_sse_buf is not None and len(non_sse_buf) < 262144:
                         non_sse_buf.extend(chunk)
-                    elif is_sse and b"predicted_per_second" in chunk:
-                        try:
-                            for ln in chunk.decode("utf-8", "ignore").splitlines():
-                                if ln.startswith("data:") and "predicted_per_second" in ln:
-                                    ev = json.loads(ln[5:].strip())
-                                    tm = ev.get("timings") or {}
-                                    us = ev.get("usage") or {}
-                                    lease.record_metrics(
-                                        completion_tokens=us.get("completion_tokens", 0),
-                                        predicted_per_second=tm.get("predicted_per_second"),
-                                    )
-                        except Exception:
-                            pass
+                    elif is_sse:
+                        if b"data:" in chunk:
+                            last_sse_event_ts = now_m
+                        if b"predicted_per_second" in chunk:
+                            try:
+                                for ln in chunk.decode("utf-8", "ignore").splitlines():
+                                    if ln.startswith("data:") and "predicted_per_second" in ln:
+                                        ev = json.loads(ln[5:].strip())
+                                        tm = ev.get("timings") or {}
+                                        us = ev.get("usage") or {}
+                                        lease.record_metrics(
+                                            completion_tokens=us.get("completion_tokens", 0),
+                                            predicted_per_second=tm.get("predicted_per_second"),
+                                        )
+                            except Exception:
+                                pass
                     _write_chunk(chunk)
+                    # llama-server sends `:\n\n` every 30s during prefill; upgrade comment-only wakeups
+                    # on /v1/responses into a typed `response.in_progress` event so event-level timers reset.
+                    if is_sse and is_responses_api and b"data:" not in chunk and (now_m - last_sse_event_ts >= KEEPALIVE_INTERVAL_S):
+                        _sse_hb()
                 if non_sse_buf:
                     try:
                         jd = json.loads(non_sse_buf.decode("utf-8", "ignore"))

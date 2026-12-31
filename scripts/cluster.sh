@@ -17,6 +17,7 @@ BACKEND_PORT="${BACKEND_PORT:-11435}"
 CTX_SIZE="${CTX_SIZE:-131072}"
 KV_CACHE_TYPE="${KV_CACHE_TYPE:-q8_0}"
 CHECKPOINT_MIN_STEP="${CHECKPOINT_MIN_STEP:-256}"
+LLAMA_TIMEOUT="${LLAMA_TIMEOUT:-14400}"
 RPC_DEVICE="${RPC_DEVICE:-CPU}"
 RPC_THREADS="${RPC_THREADS:-auto}"
 REASONING="${REASONING:-off}"
@@ -260,6 +261,7 @@ ctx-size = $CTX_SIZE
 cache-type-k = $KV_CACHE_TYPE
 cache-type-v = $KV_CACHE_TYPE
 checkpoint-min-step = $CHECKPOINT_MIN_STEP
+timeout = $LLAMA_TIMEOUT
 parallel = 1
 flash-attn = on
 jinja = true
@@ -602,6 +604,7 @@ start_all() {
     "$HOST_DIR/llama-server" \
       --host 127.0.0.1 \
       --port "$BACKEND_PORT" \
+      --timeout "$LLAMA_TIMEOUT" \
       --models-preset "$PRESET_FILE" \
       --models-max "$eff_models_max" \
       </dev/null >"$SERVER_LOG" 2>&1 &
