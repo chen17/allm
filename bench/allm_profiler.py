@@ -775,9 +775,167 @@ def run_round2_ab(nodes, out_json):
     return out_rows
 
 
+PROMPT_AGENTIC_CODE = (
+    "請將以下 Python 類別中的 `MAX_RETRY = 3` 改為 `MAX_RETRY = 5`，並在 `execute` 加入一行 timeout log，"
+    "其餘所有方法與型別註解請保持一字不改完整輸出（不要加額外解說）：\n"
+    "```python\n"
+    "class RpcPipelineDispatcher:\n"
+    "    MAX_RETRY = 3\n"
+    "    DEFAULT_BUCKET_BYTES = 16384\n\n"
+    "    def __init__(self, endpoints: list[str], spin_ms: int = 110) -> None:\n"
+    "        self.endpoints = list(endpoints)\n"
+    "        self.spin_ms = spin_ms\n"
+    "        self.completed_batches = 0\n"
+    "        self.bytes_sent = 0\n\n"
+    "    def align_payload(self, payload: bytes) -> bytes:\n"
+    "        rem = len(payload) % self.DEFAULT_BUCKET_BYTES\n"
+    "        if rem == 0:\n"
+    "            return payload\n"
+    "        return payload + b'\\x00' * (self.DEFAULT_BUCKET_BYTES - rem)\n\n"
+    "    def execute(self, graph_uid: int, payload: bytes) -> dict[str, int]:\n"
+    "        aligned = self.align_payload(payload)\n"
+    "        for attempt in range(self.MAX_RETRY):\n"
+    "            if len(aligned) >= self.DEFAULT_BUCKET_BYTES:\n"
+    "                self.completed_batches += 1\n"
+    "                self.bytes_sent += len(aligned)\n"
+    "                return {'uid': graph_uid, 'attempt': attempt, 'bytes': len(aligned)}\n"
+    "        raise RuntimeError('rpc dispatch failed')\n"
+    "```\n"
+)
+
+
+def run_round3_gufo(nodes, out_json):
+    """Benchmark all 5 Gufo-inspired optimizations:
+    1. Host RAM + NVMe Disk Prompt Checkpoint Cache (--cache-ram + --cache-disk)
+    2. Coalesced + Fixed-Bucket Aligned RPC Batching (GGML_RPC_BATCH_COALESCE=1 vs 0)
+    3. ARM64 NEON Row-Fused L1-Tiled Gated DeltaNet + SSM Conv + blk.39 wo prefill pruning
+    4. MoE-Safe Adaptive Agentic Code-Copy Lookup (--spec-type ngram-mod)
+    5. Phone UFS 1 MiB Zero-Copy Direct pread Cache I/O
+    """
+    unload_prod_35b()
+    ensure_phone_bundle(nodes)
+    rpc_csv = ",".join(f"{n['rndis_ip']}:50052" for n in nodes)
+
+    restart_phone_rpc(
+        nodes,
+        threads=6,
+        poll=50,
+        spin_ms=110,
+        cpumask="auto",
+        strict_cpu=0,
+        prio=0,
+        rpc_profile=0,
+        moe_profile=0,
+    )
+
+    cache_dir = Path("/tmp/allm_bench_prompt_cache")
+    sh(["rm", "-rf", str(cache_dir)])
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    results = {}
+
+    # Case B0: GDN NEON + blk.39 pruning + UFS 1MiB pread, with RPC Batch Coalescing OFF
+    print("\n[Round3] Running B0_gdn_neon_coalesce_off...")
+    t_load0 = time.monotonic()
+    with BenchLlamaServer(
+        ["--rpc", rpc_csv, "--fit", "off", "-ngl", "99", "--tensor-split", "15,15,10"],
+        env_extra={"GGML_RPC_LOGITS_TOPK": "1024", "GGML_RPC_GRAPH_HASH_CACHE": "1", "GGML_RPC_BATCH_COALESCE": "0"},
+        log_path="/tmp/allm_r3_B0.log",
+    ):
+        load_s_b0 = round(time.monotonic() - t_load0, 2)
+        run_completion(BENCH_PORT, "請簡答：台灣最高的山是什麼？", max_tokens=16)
+        b0_c1 = run_completion(BENCH_PORT, PROMPT_MIXED, max_tokens=140)
+        b0_c2 = run_completion(BENCH_PORT, PROMPT_LONG_REGRESSION[0], max_tokens=140)
+        b0_code = run_completion(BENCH_PORT, PROMPT_AGENTIC_CODE, max_tokens=200)
+    results["B0_gdn_neon_coalesce_off"] = {
+        "load_ready_s": load_s_b0,
+        "avg_tg_tok_s": round((b0_c1["tg_tok_s"] + b0_c2["tg_tok_s"]) / 2.0, 3),
+        "avg_pp_tok_s": round((b0_c1["pp_tok_s"] + b0_c2["pp_tok_s"]) / 2.0, 3),
+        "code_edit_tg_tok_s": b0_code["tg_tok_s"],
+        "run_mixed": b0_c1,
+        "run_tech": b0_c2,
+        "run_code": b0_code,
+    }
+    print(
+        f"  -> B0 (coalesce=0): load={load_s_b0}s, avg_tg={results['B0_gdn_neon_coalesce_off']['avg_tg_tok_s']:.2f} tok/s "
+        f"(sha={b0_c1['text_sha16']}/{b0_c2['text_sha16']}), avg_pp={results['B0_gdn_neon_coalesce_off']['avg_pp_tok_s']:.2f} tok/s, "
+        f"code_tg={b0_code['tg_tok_s']:.2f} tok/s"
+    )
+
+    # Case B1: Full stack (Coalesced Batch + Bucket Align + GDN NEON + Agentic Lookup + Host RAM/Disk Prompt Cache) + Trace
+    long_prefix = (" ".join(PROMPT_LONG_REGRESSION) + "\n") * 4  # ~1,200+ tokens prefix
+    print("\n[Round3] Running B1_full_gufo_5x_stack (with RPC trace & disk prompt cache)...")
+    t_load1 = time.monotonic()
+    b1_flags = [
+        "--rpc", rpc_csv, "--fit", "off", "-ngl", "99", "--tensor-split", "15,15,10",
+        "--ctx-checkpoints", "64", "--checkpoint-min-step", "256",
+        "--cache-ram", "16384", "--cache-disk", str(cache_dir), "--cache-disk-min-tokens", "256",
+        "--spec-type", "ngram-mod", "--spec-ngram-mod-n-match", "16",
+        "--spec-ngram-mod-n-min", "3", "--spec-ngram-mod-n-max", "12",
+    ]
+    with BenchLlamaServer(
+        b1_flags,
+        env_extra={
+            "GGML_RPC_LOGITS_TOPK": "1024",
+            "GGML_RPC_GRAPH_HASH_CACHE": "1",
+            "GGML_RPC_BATCH_COALESCE": "1",
+            "GGML_RPC_PROFILE": "1",
+            "GGML_RPC_PROFILE_EVERY": "40",
+        },
+        log_path="/tmp/allm_r3_B1.log",
+    ):
+        load_s_b1 = round(time.monotonic() - t_load1, 2)
+        run_completion(BENCH_PORT, "請簡答：台灣最高的山是什麼？", max_tokens=16)
+        b1_c1 = run_completion(BENCH_PORT, PROMPT_MIXED, max_tokens=140)
+        b1_c2 = run_completion(BENCH_PORT, PROMPT_LONG_REGRESSION[0], max_tokens=140)
+        b1_code = run_completion(BENCH_PORT, PROMPT_AGENTIC_CODE, max_tokens=200)
+        # Cold prefill of ~1,200-token prefix + eviction to --cache-disk
+        cold_pref = run_completion(BENCH_PORT, long_prefix + "\n請用一句話總結上述三個主題。", max_tokens=24)
+        # Trigger slot switch to flush idle slot checkpoint to RAM/disk cache
+        run_completion(BENCH_PORT, "另一個獨立對話分支測試：1+1=?", max_tokens=8)
+        ram_reuse = run_completion(BENCH_PORT, long_prefix + "\n請列出上述指南的兩個核心重點。", max_tokens=24)
+
+    # Restart a fresh llama-server pointing at the SAME --cache-disk to verify post-restart NVMe prompt cache hit!
+    with BenchLlamaServer(
+        b1_flags,
+        env_extra={"GGML_RPC_LOGITS_TOPK": "1024", "GGML_RPC_GRAPH_HASH_CACHE": "1", "GGML_RPC_BATCH_COALESCE": "1"},
+        log_path="/tmp/allm_r3_B1_disk.log",
+    ):
+        disk_reuse = run_completion(BENCH_PORT, long_prefix + "\n重啟後繼續同一長對話：請給出一段總結。", max_tokens=24)
+        therms = sample_phone_thermals(nodes)
+
+    host_prof = parse_json_tag_lines(Path("/tmp/allm_r3_B1.log").read_text(errors="replace"), "[RPC-PROF-HOST]")
+    results["B1_full_gufo_5x_stack"] = {
+        "load_ready_s": load_s_b1,
+        "avg_tg_tok_s": round((b1_c1["tg_tok_s"] + b1_c2["tg_tok_s"]) / 2.0, 3),
+        "avg_pp_tok_s": round((b1_c1["pp_tok_s"] + b1_c2["pp_tok_s"]) / 2.0, 3),
+        "code_edit_tg_tok_s": b1_code["tg_tok_s"],
+        "code_edit_draft_n": b1_code["draft_n"],
+        "code_edit_draft_accepted": b1_code["draft_accepted"],
+        "prompt_cache_cold_wall_s": cold_pref["wall_s"],
+        "prompt_cache_ram_wall_s": ram_reuse["wall_s"],
+        "prompt_cache_disk_restart_wall_s": disk_reuse["wall_s"],
+        "run_mixed": b1_c1,
+        "run_tech": b1_c2,
+        "run_code": b1_code,
+        "thermals": therms,
+        "host_rpc_prof": host_prof,
+    }
+    print(
+        f"  -> B1 (full 5x): load={load_s_b1}s, avg_tg={results['B1_full_gufo_5x_stack']['avg_tg_tok_s']:.2f} tok/s "
+        f"(sha={b1_c1['text_sha16']}/{b1_c2['text_sha16']}), code_tg={b1_code['tg_tok_s']:.2f} tok/s "
+        f"(lookup={b1_code['draft_accepted']}/{b1_code['draft_n']}), "
+        f"cache wall_s: cold={cold_pref['wall_s']}s -> RAM={ram_reuse['wall_s']}s -> DiskRestart={disk_reuse['wall_s']}s"
+    )
+    sh(["rm", "-rf", str(cache_dir)])
+    Path(out_json).write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"[Round3] Saved -> {out_json}")
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser(description="ALLM 5-Stage Profiler & Optimizer")
-    ap.add_argument("--mode", required=True, choices=["trace", "placement", "threadpool", "regression", "round2-ab"])
+    ap.add_argument("--mode", required=True, choices=["trace", "placement", "threadpool", "regression", "round2-ab", "round3-gufo"])
     ap.add_argument("--out", default="/tmp/allm_profile_out.json")
     ap.add_argument("--placement-flags", default="--fit on --fit-target 3800,3800,3800")
     ap.add_argument("--max-tokens", type=int, default=512)
@@ -799,6 +957,8 @@ def main():
         run_stage5_regression(nodes, args.out, max_tokens_per_turn=args.max_tokens)
     elif args.mode == "round2-ab":
         run_round2_ab(nodes, args.out)
+    elif args.mode == "round3-gufo":
+        run_round3_gufo(nodes, args.out)
 
 
 if __name__ == "__main__":

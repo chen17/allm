@@ -53,17 +53,18 @@ curl -L --fail -o android-ndk-r29-linux.zip \
 unzip -q android-ndk-r29-linux.zip
 ```
 
-### Apply Patches (Qualcomm Adreno 830 Vulkan MMVQ + Server-Side RPC KleidiAI/`I8MM` Repack + Persistent Threadpool/`TCP_QUICKACK` + Scatter-Gather IOV / MoE Work-Stealing / Hexagon-OpenCL RPC + Micro-RPC & MoE Trace Profiler / Active Spin-Window)
+### Apply Patches (Qualcomm Adreno 830 Vulkan MMVQ + Server-Side RPC KleidiAI/`I8MM` Repack + Persistent Threadpool/`TCP_QUICKACK` + Scatter-Gather IOV / MoE Work-Stealing / Hexagon-OpenCL RPC + Micro-RPC & MoE Trace Profiler / Active Spin-Window + Gufo-Inspired ARM64 NEON Gated DeltaNet / UFS 1 MiB Direct Cache / Adaptive Code Lookup)
 ```bash
 git -C llama.cpp apply /path/to/allm/patches/vulkan-qualcomm-mmvq.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-kleidiai-repack.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-threadpool-quickack.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-iov-moe-npu.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-moe-trace-profiler.patch
+git -C llama.cpp apply /path/to/allm/patches/gufo-rpc-gdn-lookup-ufs.patch
 ```
 
-### Build Host Zen 4 `libggml-rpc.so` (`sendmsg`/`recvmsg` Scatter-Gather IOV + Adaptive Host Dispatcher Spin)
-Replace the stock prebuilt `~/llama-rpc/host/libggml-rpc.so` with the patched AMD Zen 4 (`-march=znver4 -flto`) RPC plugin:
+### Build Host Zen 4 Libraries (`libggml-rpc.so`, `libllama.so.1.2.0`, `libllama-common.so.1.2.0`)
+Replace the stock prebuilt `~/llama-rpc/host/libggml-rpc.so`, `libllama.so.1.2.0` (`qwen4exp` `blk.39` prefill `wo`/`ssm_out` row pruning), and `libllama-common.so.1.2.0` (MoE-safe adaptive `ngram-mod` copy lookup) with AMD Zen 4 (`-march=znver4 -flto`) builds:
 ```bash
 cmake -S llama.cpp -B build-host-zen4 \
   -DCMAKE_BUILD_TYPE=Release \
@@ -72,13 +73,17 @@ cmake -S llama.cpp -B build-host-zen4 \
   -DGGML_RPC=ON \
   -DGGML_NATIVE=OFF \
   -DGGML_OPENMP=OFF \
+  -DLLAMA_BUILD_COMMON=ON \
   -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
   -DCMAKE_BUILD_RPATH="\$ORIGIN" \
   -DCMAKE_C_FLAGS="-O3 -DNDEBUG -march=znver4 -mtune=znver4 -flto" \
   -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG -march=znver4 -mtune=znver4 -flto"
 
-cmake --build build-host-zen4 --target ggml-rpc -j "$(nproc)"
-scp build-host-zen4/bin/libggml-rpc.so <user>@<host>:~/llama-rpc/host/libggml-rpc.so
+cmake --build build-host-zen4 --target ggml-rpc llama llama-common -j "$(nproc)"
+scp build-host-zen4/bin/libggml-rpc.so \
+    build-host-zen4/bin/libllama.so.1.2.0 \
+    build-host-zen4/bin/libllama-common.so.1.2.0 \
+    <user>@<host>:~/llama-rpc/host/
 ```
 
 ### Build KleidiAI + `I8MM` Repack + Oryon-1 ThinLTO + RPC Server (`ggml-rpc-server`, `libggml-cpu.so`, `libggml-rpc.so`, `libggml-vulkan.so`)

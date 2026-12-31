@@ -16,7 +16,24 @@ PORT="${PORT:-11434}"
 BACKEND_PORT="${BACKEND_PORT:-11435}"
 CTX_SIZE="${CTX_SIZE:-131072}"
 KV_CACHE_TYPE="${KV_CACHE_TYPE:-q8_0}"
-CHECKPOINT_MIN_STEP="${CHECKPOINT_MIN_STEP:-256}"
+CHECKPOINT_MIN_STEP="${CHECKPOINT_MIN_STEP:-2048}"
+CTX_CHECKPOINTS="${CTX_CHECKPOINTS:-32}"
+PROMPT_CACHE_DIR="${PROMPT_CACHE_DIR:-$BASE_DIR/prompt-cache}"
+CACHE_RAM_35B_MIB="${CACHE_RAM_35B_MIB:-24576}"
+CACHE_RAM_FAST_MIB="${CACHE_RAM_FAST_MIB:-4096}"
+CACHE_DISK_MAX_MIB="${CACHE_DISK_MAX_MIB:-65536}"
+CACHE_DISK_MIN_TOKENS="${CACHE_DISK_MIN_TOKENS:-512}"
+# Agentic ngram-mod copy lookup: enabled by default on pure-Transformer models (0-byte KV pointer rollback);
+# disabled by default on hybrid Gated DeltaNet recurrent models where speculative rollback snapshots ~60 MiB over USB.
+ENABLE_AGENTIC_LOOKUP="${ENABLE_AGENTIC_LOOKUP:-1}"
+ENABLE_RECURRENT_LOOKUP="${ENABLE_RECURRENT_LOOKUP:-0}"
+LOOKUP_N_MATCH="${LOOKUP_N_MATCH:-16}"
+LOOKUP_N_MIN="${LOOKUP_N_MIN:-3}"
+LOOKUP_N_MAX="${LOOKUP_N_MAX:-12}"
+UFS_KEEPWARM_MS="${UFS_KEEPWARM_MS:-0}"
+# Zero-copy pipelined SET_TENSOR (0) overlaps USB 3.2 DMA ahead of graph_compute (11.79 vs 10.28 tok/s);
+# set RPC_BATCH_COALESCE=1 only on high-RTT Wi-Fi / WAN TCP links.
+RPC_BATCH_COALESCE="${RPC_BATCH_COALESCE:-0}"
 LLAMA_TIMEOUT="${LLAMA_TIMEOUT:-14400}"
 RPC_DEVICE="${RPC_DEVICE:-CPU}"
 RPC_THREADS="${RPC_THREADS:-auto}"
@@ -260,7 +277,12 @@ fit-target = $fit_csv
 ctx-size = $CTX_SIZE
 cache-type-k = $KV_CACHE_TYPE
 cache-type-v = $KV_CACHE_TYPE
+ctx-checkpoints = $CTX_CHECKPOINTS
 checkpoint-min-step = $CHECKPOINT_MIN_STEP
+cache-ram = $CACHE_RAM_FAST_MIB
+cache-disk = $PROMPT_CACHE_DIR
+cache-disk-max-size = $CACHE_DISK_MAX_MIB
+cache-disk-min-tokens = $CACHE_DISK_MIN_TOKENS
 timeout = $LLAMA_TIMEOUT
 parallel = 1
 flash-attn = on
@@ -279,11 +301,18 @@ PRE
     PRELOAD_TARGETS+=("gemma-4-e2b-it")
   fi
   local pool1_mtp_cfg=""
+  local transformer_lookup_cfg=""
+  if [ "${ENABLE_AGENTIC_LOOKUP:-1}" = "1" ]; then
+    transformer_lookup_cfg=$'\nspec-type = ngram-mod\nspec-ngram-mod-n-match = '"$LOOKUP_N_MATCH"$'\nspec-ngram-mod-n-min = '"$LOOKUP_N_MIN"$'\nspec-ngram-mod-n-max = '"$LOOKUP_N_MAX"
+  fi
   local default_pool1_split="15,15,10"
   if [ "${ENABLE_MTP:-0}" = "1" ]; then
     pool1_mtp_cfg=$'\nspec-type = draft-mtp\nspec-draft-n-max = 1'
     default_pool1_split="15,15,11"
+  elif [ "${ENABLE_RECURRENT_LOOKUP:-0}" = "1" ]; then
+    pool1_mtp_cfg="$transformer_lookup_cfg"
   fi
+  local pool1_cache_cfg=$'\ncache-ram = '"$CACHE_RAM_35B_MIB"
   local pool1_placement_cfg="fit-target = $pool1_fit"
   if [ "$pool1_use_custom_split" = "1" ]; then
     # Stage 3 optimal topology-aware 3x SM8750 placement: 15 layers each on RPC0/RPC1 (Native 20G USB 3.2)
@@ -298,7 +327,7 @@ PRE
 model = $MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf
 mmproj = $MODELS_DIR/qwen4-35b-tw-ud35-vl/mmproj-F16.gguf
 rpc = $pool1_rpc
-${pool1_placement_cfg}${pool1_mtp_cfg}
+${pool1_placement_cfg}${pool1_cache_cfg}${pool1_mtp_cfg}
 PRE
     if [ "${PREFER_35B_Q4_0:-0}" != "1" ] || [ ! -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf" ]; then
       PRELOAD_TARGETS+=("qwen4-35b-tw-ud35-vl-64k")
@@ -312,7 +341,7 @@ PRE
 model = $MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf
 mmproj = $MODELS_DIR/qwen4-35b-tw-ud35-vl/mmproj-F16.gguf
 rpc = $pool1_rpc
-${pool1_placement_cfg}${pool1_mtp_cfg}
+${pool1_placement_cfg}${pool1_cache_cfg}${pool1_mtp_cfg}
 PRE
     if [ "${PREFER_35B_Q4_0:-0}" = "1" ]; then
       PRELOAD_TARGETS+=("qwen4-35b-tw-ud35-vl-q4_0")
@@ -325,7 +354,7 @@ PRE
 [qwen4-35b-tw-dpo-v2]
 model = $MODELS_DIR/qwen4-35b-tw-dpo-v2.gguf
 rpc = $pool1_rpc
-${pool1_placement_cfg}${pool1_mtp_cfg}
+${pool1_placement_cfg}${pool1_cache_cfg}${pool1_mtp_cfg}
 PRE
     if [ ! -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf" ]; then
       PRELOAD_TARGETS+=("qwen4-35b-tw-dpo-v2")
@@ -399,7 +428,7 @@ model = $MODELS_DIR/gemma-4-26b-a4b-it/gemma-4-26B-A4B-it-Q4_0.gguf
 mmproj = $MODELS_DIR/gemma-4-26b-a4b-it/mmproj-gemma-4-26B-A4B-it-Q8_0.gguf
 rpc = $gemma26_rpc
 fit-target = $gemma26_fit
-ubatch-size = 128
+ubatch-size = 128${transformer_lookup_cfg}
 PRE
   fi
 
@@ -420,7 +449,7 @@ model = $MODELS_DIR/gemma-4-e2b-it/gemma-4-E2B-it-Q4_0.gguf
 mmproj = $MODELS_DIR/gemma-4-e2b-it/mmproj-gemma-4-E2B-it-Q8_0.gguf
 rpc = $gemma_e2b_rpc
 fit-target = $gemma_e2b_fit
-ctx-size = 16384
+ctx-size = 16384${transformer_lookup_cfg}
 PRE
   fi
 
@@ -548,7 +577,7 @@ start_all() {
       fi
     fi
 
-    local rpc_env="ADSP_LIBRARY_PATH=$dev_remote_dir LD_LIBRARY_PATH=$dev_remote_dir HOME=$dev_remote_dir XDG_CACHE_HOME=$dev_remote_dir/cache GGML_HEXAGON_MBUF=${HEXAGON_MBUF:-1024M:1024M:2400M} GGML_RPC_POLL=${RPC_POLL:-50} GGML_RPC_SPIN_MS=$dev_spin_ms GGML_RPC_SPIN_ADAPTIVE=${RPC_SPIN_ADAPTIVE:-1} GGML_RPC_CPUMASK=$dev_cpumask GGML_RPC_STRICT_CPU=${RPC_STRICT_CPU:-0} GGML_RPC_PRIO=${RPC_PRIO:-0} GGML_RPC_PROFILE=${RPC_PROFILE:-0} GGML_RPC_PROFILE_EVERY=${RPC_PROFILE_EVERY:-40} GGML_MOE_PROFILE=${MOE_PROFILE:-0} GGML_MOE_PROFILE_EVERY=${MOE_PROFILE_EVERY:-40}"
+    local rpc_env="ADSP_LIBRARY_PATH=$dev_remote_dir LD_LIBRARY_PATH=$dev_remote_dir HOME=$dev_remote_dir XDG_CACHE_HOME=$dev_remote_dir/cache GGML_HEXAGON_MBUF=${HEXAGON_MBUF:-1024M:1024M:2400M} GGML_RPC_POLL=${RPC_POLL:-50} GGML_RPC_SPIN_MS=$dev_spin_ms GGML_RPC_SPIN_ADAPTIVE=${RPC_SPIN_ADAPTIVE:-1} GGML_RPC_CPUMASK=$dev_cpumask GGML_RPC_STRICT_CPU=${RPC_STRICT_CPU:-0} GGML_RPC_PRIO=${RPC_PRIO:-0} GGML_RPC_UFS_KEEPWARM_MS=$UFS_KEEPWARM_MS GGML_RPC_PROFILE=${RPC_PROFILE:-0} GGML_RPC_PROFILE_EVERY=${RPC_PROFILE_EVERY:-40} GGML_MOE_PROFILE=${MOE_PROFILE:-0} GGML_MOE_PROFILE_EVERY=${MOE_PROFILE_EVERY:-40}"
     if [ -n "$rndis_ip" ]; then
       echo "[cluster] Starting RPC ($dev_rpc_device -t $dev_threads, spin=${dev_spin_ms}ms, mask=$dev_cpumask, fit-target=${dev_fit}MiB) on $dev ($model) -> direct USB RNDIS ${rndis_ip}:50052..."
       adb -s "$dev" shell "nohup sh -c 'cd $dev_remote_dir && $rpc_env exec ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d $dev_rpc_device -t $dev_threads -c' </dev/null >$dev_remote_dir/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
@@ -595,10 +624,12 @@ start_all() {
     fi
   fi
 
-  echo "[cluster] Starting llama-server backend on 127.0.0.1:$BACKEND_PORT (preset: $PRESET_FILE, models-max: $eff_models_max)..."
+  mkdir -p "$PROMPT_CACHE_DIR"
+  echo "[cluster] Starting llama-server backend on 127.0.0.1:$BACKEND_PORT (preset: $PRESET_FILE, models-max: $eff_models_max, cache-ram: ${CACHE_RAM_35B_MIB}MiB, cache-disk: $PROMPT_CACHE_DIR)..."
   setsid env LD_LIBRARY_PATH="$HOST_DIR" \
     GGML_RPC_LOGITS_TOPK="${RPC_LOGITS_TOPK:-1024}" \
     GGML_RPC_GRAPH_HASH_CACHE="${RPC_GRAPH_HASH_CACHE:-1}" \
+    GGML_RPC_BATCH_COALESCE="$RPC_BATCH_COALESCE" \
     GGML_RPC_PROFILE="${RPC_PROFILE:-0}" \
     GGML_RPC_PROFILE_EVERY="${RPC_PROFILE_EVERY:-40}" \
     "$HOST_DIR/llama-server" \
