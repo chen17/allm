@@ -8,16 +8,35 @@ Turn USB-connected retail Android phones and tablets (**no root required**) into
 
 ![ALLM Original vs Tuned Speed Overview](docs/assets/speedup-overview.svg)
 
-| Model / Metric | Original (原始速度) | Tuned (調整後速度) | Gain (加速倍率) | Key Tuning Highlights |
-| :--- | :---: | :---: | :---: | :--- |
-| **`Qwen4-35B-A3B` + VL Decode**<br>*(3× `SM8750`, `128K` ctx)* | `1.19 tok/s` *(initial)*<br>`7.84 tok/s` *(3-phone base)* | **`14.50–15.06 tok/s`** | **`12.7×`**<br>*(+92% vs 3-phone)* | USB 3.x RNDIS + Oryon KleidiAI `I8MM` `Q4_0` + ARM64 NEON Gated DeltaNet & 4-Stream HC/RMSNorm 548-Barrier Fusion + On-Device Top-1024 Logits |
-| **`Qwen4-35B-A3B` Prefill (`pp`)** | `0.87 tok/s` | **`39.81–48.0+ tok/s`** | **`~46–55×`** | 4-Row `I8MM` `GEMM` + Zero-Copy Socket `SET_TENSOR` + `blk.39` Non-Logit Row Pruning |
-| **`Qwen4-35B` Cold Startup Load** | `> 140 s` | **`50.5 s`** *(resident: `0 s`)* | **`2.8×` faster** | Phone UFS `1 MiB` Direct `pread()` Cache I/O + 4-Model Resident Preload |
-| **Long-Context Multi-Turn Resume** | `33.85 s` *(1K-tok cold)* | **`6.77 s`** *(saves >99% @ 50K)* | **`5.0×–100×+`** | `24 GiB` Host RAM + `64 GiB` NVMe `--cache-disk` (`checkpoint-min-step=2048`) + 15 s Codex SSE Heartbeats |
-| **`Gemma-4-26B-A4B` Code Edit**<br>*(2× `SM8750`, `128K` ctx)* | `13.72 tok/s` | **`20.88 tok/s`** *(`77.1 tok/s` `pp`)* | **`+52.2%`** | MoE-Safe Adaptive `ngram-mod` Code Lookup (`97.8%` accept, `0`-byte KV rollback) |
-| **`Qwen-4B` Single-Phone**<br>*(1× `SM8750`)* | `3.44 tok/s` decode<br>`2.33 tok/s` prefill | **`17.26 tok/s` decode**<br>**`974.2 tok/s` prefill** | **`5.0×` decode**<br>**`418×` prefill** | Single-Phone Pinning + KleidiAI `I8MM` RPC Repack (`16.97`) / Qualcomm Hexagon v79 HMX NPU RPC (`HTP0`) |
-| **`Gemma-4-E2B` + VL Single-Phone**<br>*(1× `SM8750` / `SM8250`)* | `~7.9 tok/s` *(Vulkan)* | **`27.71 tok/s` decode**<br>**`1,312.0 tok/s` prefill** | **`3.5×` decode**<br>**`5.1×` prefill** | Qualcomm Hexagon v79 HMX NPU (`HTP0`) over patched `ggml-rpc` (`9.14 tok/s` resident on `SM8250` tablet) |
-| **6-Device 4-Pool Aggregate** | `1.19–7.84 tok/s` | **`~44.8 tok/s` concurrent** | **`5.7×–37×`** | 4 Resident Models Across All 6 Android Devices (`Pool 1..4` ETA-Optimal Router) |
+| Model / Metric | Original (原始速度) | Tuned (調整後速度) | Gain (加速倍率) | Compute `tok/s/W`* | Key Tuning Highlights |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`Qwen4-35B-A3B` + VL Decode**<br>*(3× `SM8750`, `128K` ctx)* | `1.19 tok/s` *(initial)*<br>`7.84 tok/s` *(3-phone)* | **`14.50–15.06 tok/s`** | **`12.7×`**<br>*(+92% vs 3-phone)* | **`0.82 tok/s/W`**<br>*(`~18 W` phones)* | USB 3.x RNDIS + Oryon KleidiAI `I8MM` `Q4_0` + ARM64 NEON GDN & 4-Stream HC/RMSNorm 548-Barrier Fusion + Top-1024 Logits |
+| **`Qwen4-35B-A3B` Prefill (`pp`)** | `0.87 tok/s` | **`39.81–48.0+ tok/s`** | **`~46–55×`** | **`~2.2 tok/s/W`** | 4-Row `I8MM` `GEMM` + Zero-Copy Socket `SET_TENSOR` + `blk.39` Non-Logit Row Pruning |
+| **`Qwen4-35B` Cold Startup Load** | `> 140 s` | **`50.5 s`** *(resident: `0 s`)* | **`2.8×` faster** | — | Phone UFS `1 MiB` Direct `pread()` Cache I/O + 4-Model Resident Preload |
+| **Long-Context Multi-Turn Resume** | `33.85 s` *(1K-tok cold)* | **`6.77 s`** *(saves >99% @ 50K)* | **`5.0×–100×+`** | — | `24 GiB` Host RAM + `64 GiB` NVMe `--cache-disk` (`checkpoint-min-step=2048`) + 15 s Codex SSE Heartbeats |
+| **`Gemma-4-26B-A4B` Code Edit**<br>*(2× `SM8750`, `128K` ctx)* | `13.72 tok/s` | **`20.88 tok/s`** *(`77.1 tok/s` `pp`)* | **`+52.2%`** | **`1.67 tok/s/W`**<br>*(`~12.5 W` phones)* | MoE-Safe Adaptive `ngram-mod` Code Lookup (`97.8%` accept, `0`-byte KV rollback) |
+| **`Qwen-4B` Single-Phone**<br>*(1× `SM8750`)* | `3.44 tok/s` decode<br>`2.33 tok/s` prefill | **`17.26 tok/s` decode**<br>**`974.2 tok/s` prefill** | **`5.0×` decode**<br>**`418×` prefill** | **`2.88 tok/s/W`**<br>*(`~6.0 W` HTP0)* | Single-Phone Pinning + KleidiAI `I8MM` RPC Repack (`16.97`) / Qualcomm Hexagon v79 HMX NPU RPC (`HTP0`) |
+| **`Gemma-4-E2B` + VL Single-Phone**<br>*(1× `SM8750` / `SM8250`)* | `~7.9 tok/s` *(Vulkan)* | **`27.71 tok/s` decode**<br>**`1,312.0 tok/s` prefill** | **`3.5×` decode**<br>**`5.1×` prefill** | **`5.04 tok/s/W`**<br>*(`~5.5 W` HTP0)* | Qualcomm Hexagon v79 HMX NPU (`HTP0`) over patched `ggml-rpc` (`9.14 tok/s` resident on `SM8250` tablet) |
+| **6-Device 4-Pool Aggregate** | `1.19–7.84 tok/s` | **`~44.8 tok/s` concurrent** | **`5.7×–37×`** | **`1.32 tok/s/W`**<br>*(`~34 W` 6 nodes)* | 4 Resident Models Across All 6 Android Devices (`Pool 1..4` ETA-Optimal Router) |
+
+*\*`tok/s/W` (`= tokens / Joule`) above reflects Android compute-device power (screens & radios off; pipeline-parallel `-sm layer` runs 1 phone active at a time = ~33% duty cycle/phone → `~18 W` across 3× `SM8750`). Including the `amd` Zen 4 host coordinator (`21.9 W` measured APU PPT, `~30 W` host board → `~48 W` total wall power), 35B whole-system efficiency is **`0.31 tok/s/W`** (or **`~0.65 tok/s/W`** with a `5 W` SBC host).*
+
+### Energy Efficiency (`tok/s/W` = `tok/J`) vs. GPUs & Unified-Memory Systems (`Qwen4-35B-A3B Q4_0` + `128K` ctx, `~34 GB` Footprint, `Batch = 1`)
+
+| Platform (`Qwen4-35B-A3B`, ~34 GB w/ `128K` KV + VL) | Memory / Bandwidth | Decode (`tok/s`) | Compute Power | **Compute `tok/s/W`** | Whole-System Power | **System `tok/s/W`** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **ALLM: 3× `SM8750` Phones (`48 GB` LPDDR5X)** | `48 GB` · `~240 GB/s` agg | **`14.5–15.1`** | **`~18 W`** *(3 phones)* | **`0.82 tok/s/W`** | **`~48 W`** *(+ `30 W` x86 host)*<br>*(`~23 W` w/ `5 W` SBC)* | **`0.31 tok/s/W`**<br>*(SBC: **`0.65`**)* |
+| **RTX 3090 / 4090 24GB** *(standard `llama-server` DDR5 spill)* | `24 GB` VRAM + DDR5 | `13–18` | `~190 W` *(GPU+CPU)* | `0.08 tok/s/W` | `~300 W` | `0.05 tok/s/W` |
+| **RTX 5090 Laptop 24GB** *(standard `llama-server` offload)* | `24 GB` VRAM + DDR5 | `12.6–15.8` | `~125 W` *(dGPU+CPU)* | `0.11 tok/s/W` | `~145 W` | `0.10 tok/s/W` |
+| **2× RTX 3090 (`48 GB` GDDR6X, 100% in-VRAM)** | `48 GB` · `936 GB/s` | `115–140` | `~450 W` *(2 GPUs)* | `0.28 tok/s/W` | `~580 W` | `0.22 tok/s/W` |
+| **NVIDIA RTX A6000 (`48 GB` GDDR6, 100% in-VRAM)** | `48 GB` · `768 GB/s` | `110–130` | `~230 W` *(GPU)* | `0.52 tok/s/W` | `~330 W` | `0.36 tok/s/W` |
+| **NVIDIA RTX 5090 (`32 GB` GDDR7, short-ctx in-VRAM)** | `32 GB` · `1,792 GB/s` | `210–250` | `~350 W` *(GPU)* | `0.65 tok/s/W` | `~470 W` | `0.49 tok/s/W` |
+| **NVIDIA H100 (`80 GB` HBM3, `Batch = 1` single stream)** | `80 GB` · `3,350 GB/s` | `240–300` | `~320 W` *(GPU)* | `0.84 tok/s/W` | `~480 W` | `0.56 tok/s/W` |
+| **AMD Ryzen AI 9 HX 370 (`Radeon 890M`, `64 GB` UMA)** | `64 GB` · `89.6 GB/s` | `14–18` | `~35 W` *(APU)* | `0.46 tok/s/W` | `~50 W` *(Mini-PC)* | `0.32 tok/s/W` |
+| **Apple Mac mini / MBP `M2 / M3 / M4` (`32–36 GB` Unified)** | `36 GB` · `100–120 GB/s` | `18–24` | `~18 W` *(SoC)* | **`1.15 tok/s/W`** | `~25 W` *(Mac)* | **`0.84 tok/s/W`** |
+| **Apple Mac Studio / MBP `M3 Max / M4 Max` (`48–64 GB`)** | `64 GB` · `400–546 GB/s` | `85–115` | `~65 W` *(SoC)* | **`1.54 tok/s/W`** | `~85 W` *(Mac)* | **`1.18 tok/s/W`** |
+
+> **Why mobile LPDDR5X beats desktop GDDR6X/GDDR7 on `Batch = 1` `tok/s/W`**: Single-user MoE decode is pure memory-bandwidth streaming (`~1.9 GB/token`). On-package mobile LPDDR5X consumes **`~3.5 pJ/bit`**, whereas PCB-routed discrete GDDR6X/GDDR7 consumes **`~12–15 pJ/bit` (`3–4×` more energy/byte)** plus `40–80 W` static board idle power. Only single-package Unified-Memory SoCs (Apple M-series) exceed ALLM's whole-system `tok/s/W` because they eliminate the external `~30 W` host coordinator.
 
 ---
 

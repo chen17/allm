@@ -295,9 +295,20 @@ class Collector:
                     mem[k] = int(v.split()[0])
         except Exception:
             pass
+        power_w = None
+        try:
+            import glob
+            for p in glob.glob("/sys/class/hwmon/hwmon*/power1_input"):
+                val = int(open(p).read().strip())
+                if val > 0:
+                    power_w = round(val / 1e6, 1)
+                    break
+        except Exception:
+            pass
         ports = self.listening_ports()
         return {
             "cpu_pct": cpu_pct,
+            "power_w": power_w,
             "mem_total_kb": mem.get("MemTotal", 0),
             "mem_avail_kb": mem.get("MemAvailable", 0),
             "load": open("/proc/loadavg").read().split()[:3],
@@ -681,13 +692,19 @@ async function tick(){
  const lm=s.loaded_models&&s.loaded_models.length?s.loaded_models:(s.loaded_model?[s.loaded_model]:[]);
  const lmHtml=lm.length>1?`<span style="font-size:13px;line-height:1.35;display:block">${lm.join('<br>')}</span>`:(lm[0]||'—');
  const kpiTgLbl=live&&live.tg_tps?'即時生成 (進行中)':'上次生成';
- const kpiTgVal=live&&live.tg_tps?`${(live.tg_3s_tps||live.tg_tps).toFixed(2)} tok/s`:(last.tg_tps?`${last.tg_tps.toFixed(2)} tok/s`:'—');
+ const curTps=live&&live.tg_tps?(live.tg_3s_tps||live.tg_tps):(last.tg_tps||0);
+ const curMdl=(live&&live.model)||last.model||'';
+ const kpiTgVal=curTps?`${curTps.toFixed(2)} tok/s`:'—';
  const kpiPpLbl=live&&live.phase==='pp'&&live.pp_tps?'即時 Prompt (進行中)':'上次 Prompt';
  const kpiPpVal=live&&live.pp_tps?`${live.pp_tps.toFixed(1)} tok/s`:(last.pp_tps?`${last.pp_tps.toFixed(1)} tok/s`:'—');
+ const estPhoneW=/35b/i.test(curMdl)?18.0:/26b/i.test(curMdl)?12.5:6.0;
+ const hostBoardW=(host.power_w||22)+8.0;
+ const effVal=curTps?`${(curTps/estPhoneW).toFixed(2)} tok/s/W`:'—';
+ const effSub=curTps?`<div class="mut" style="font-size:11px;margin-top:2px">手機 ~${estPhoneW}W · 含主機 ${(curTps/(estPhoneW+hostBoardW)).toFixed(2)}</div>`:'';
  const liveTokAdd=live&&live.gen_n?live.gen_n:0;
  const k=[[`常駐模型 (${lm.length})`,lmHtml],["在線手機 / RPC",`${c.phones_online??0} / ${c.rpc_running??0}`],
   ["叢集記憶體使用",`${gb(c.rss_kb||0)} / ${gb(c.mem_total_kb||0)} GB`],["剩餘可用",`${gb(c.mem_avail_kb||0)} GB`],
-  [kpiTgLbl,kpiTgVal],[kpiPpLbl,kpiPpVal],
+  [kpiTgLbl,kpiTgVal],["能源效率 (tok/W)",effVal+effSub],[kpiPpLbl,kpiPpVal],
   ["累計生成 tokens",((totals.gen_tokens||0)+liveTokAdd).toLocaleString()],["API 請求 / 錯誤",`${proxy.total??0} / ${proxy.errors??0}`]];
  $('kpis').innerHTML=k.map(([l,v])=>`<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div></div>`).join('');
  $('phones').innerHTML=s.phones.map((p,i)=>{if(!p.online)return `<div class="card ph"><h3>${p.label}<span class="tag off">離線</span></h3></div>`;
@@ -720,7 +737,7 @@ async function tick(){
   $('tgTxt').textContent='尚無請求紀錄';
  }
  spark($('hostChart'),s.host.hist_cpu||[],100,'#d29922',false);
- $('hostTxt').textContent=`CPU ${s.host.cpu_pct??'—'}% · RAM 剩 ${gb(s.host.mem_avail_kb)} / ${gb(s.host.mem_total_kb)} GB · load ${s.host.load.join(' ')}`;
+ $('hostTxt').textContent=`CPU ${s.host.cpu_pct??'—'}%${s.host.power_w!=null?` · APU ${s.host.power_w}W`:''} · RAM 剩 ${gb(s.host.mem_avail_kb)} / ${gb(s.host.mem_total_kb)} GB · load ${s.host.load.join(' ')}`;
  const liveRows=(s.live_gen||[]).map(r=>`<tr style="background:#3fb95014"><td><span style="color:var(--warn)">⚡ 進行中</span></td><td>${r.model||'—'}</td><td>${r.prompt_n??'—'}</td><td>${r.gen_n??'…'}</td>
    <td>${r.pp_tps?.toFixed(1)??'—'}</td><td><b style="color:var(--ok)">${r.tg_tps?`${(r.tg_3s_tps||r.tg_tps).toFixed(2)} (${r.tg_tps.toFixed(2)})`:'—'}</b></td><td>—</td></tr>`).join('');
  const doneRows=(s.recent_gen||[]).slice(0,12).map(r=>`<tr><td>${t(r.ts)}</td><td>${r.model||'—'}</td><td>${r.prompt_n??'—'}</td><td>${r.gen_n}</td>
