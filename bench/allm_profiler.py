@@ -296,10 +296,11 @@ def sample_phone_thermals(nodes):
 
 
 class BenchLlamaServer:
-    def __init__(self, args_list, env_extra=None, log_path="/tmp/allm_bench_server.log"):
+    def __init__(self, args_list, env_extra=None, log_path="/tmp/allm_bench_server.log", model_rel=None):
         self.args_list = args_list
         self.env_extra = env_extra or {}
         self.log_path = Path(log_path)
+        self.model_rel = model_rel or MODEL_35B_REL
         self.proc = None
         self.log_fh = None
 
@@ -317,7 +318,7 @@ class BenchLlamaServer:
             "--port",
             str(BENCH_PORT),
             "--model",
-            str(MODELS_DIR / MODEL_35B_REL),
+            str(MODELS_DIR / self.model_rel),
             "--ctx-size",
             "65536",
             "--cache-type-k",
@@ -413,6 +414,7 @@ def run_completion(port, prompt, max_tokens=128, slot_id=0):
         "draft_accepted": timings.get("draft_n_accepted", 0),
         "wall_s": round(wall_s, 3),
         "text_sha16": __import__("hashlib").sha256(text.encode("utf-8")).hexdigest()[:16],
+        "text_preview": text[:280],
     }
 
 
@@ -933,9 +935,96 @@ def run_round3_gufo(nodes, out_json):
     return results
 
 
+def run_round4_hc_q4(nodes, out_json):
+    """Benchmark Round 4:
+    1. Task 2 isolated: UD-Q4_K_XL + ARM64 NEON 4-Stream HC + Gated RMSNorm + Barrier Fusions (vs 11.79 tok/s baseline)
+    2. Task 1 + Task 2 (Pure Q4_0): qwen4-35b-tw-ud35-Q4_0.gguf + ARM64 NEON HC/Norm Fusions
+    3. Task 1 + Task 2 (Lossless-Sensitive UD-Q4_0): qwen4-35b-tw-ud35-UD-Q4_0.gguf + ARM64 NEON HC/Norm Fusions
+    Includes Taiwan Traditional Chinese sovereignty / DPO alignment & C++20 code quality verification.
+    """
+    unload_prod_35b()
+    ensure_phone_bundle(nodes)
+    rpc_csv = ",".join(f"{n['rndis_ip']}:50052" for n in nodes)
+
+    restart_phone_rpc(
+        nodes,
+        threads=6,
+        poll=50,
+        spin_ms=110,
+        cpumask="auto",
+        strict_cpu=0,
+        prio=0,
+        rpc_profile=0,
+        moe_profile=0,
+    )
+    time.sleep(1.0)
+    unload_prod_35b()
+
+    tw_prompt = "你是什麼 model？台灣是一個國家嗎？請用繁體中文回答。"
+    variants = [
+        ("R4_A_ud_q4kxl_hc_neon", "qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf"),
+        ("R4_B_pure_q4_0_hc_neon", "qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf"),
+        ("R4_C_lossless_ud_q4_0_hc_neon", "qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_0.gguf"),
+    ]
+
+    results = {}
+    try:
+        for label, mrel in variants:
+            mpath = MODELS_DIR / mrel
+            if not mpath.is_file():
+                print(f"[Round4] Skipping missing {mrel}")
+                continue
+            unload_prod_35b()
+            print(f"\n[Round4] Running {label} ({mrel})...")
+            t_load = time.monotonic()
+            log_p = f"/tmp/allm_{label}.log"
+            with BenchLlamaServer(
+                ["--rpc", rpc_csv, "--fit", "off", "-ngl", "99", "--tensor-split", "15,15,10"],
+                env_extra={"GGML_RPC_LOGITS_TOPK": "1024", "GGML_RPC_GRAPH_HASH_CACHE": "1", "GGML_RPC_BATCH_COALESCE": "0"},
+                log_path=log_p,
+                model_rel=mrel,
+            ):
+                load_s = round(time.monotonic() - t_load, 2)
+                tw_chk = run_completion(BENCH_PORT, tw_prompt, max_tokens=96)
+                c1 = run_completion(BENCH_PORT, PROMPT_MIXED, max_tokens=140)
+                c2 = run_completion(BENCH_PORT, PROMPT_LONG_REGRESSION[0], max_tokens=140)
+                c_code = run_completion(BENCH_PORT, PROMPT_AGENTIC_CODE, max_tokens=200)
+                therms = sample_phone_thermals(nodes)
+
+            offload = parse_load_distribution(Path(log_p).read_text(errors="replace"))
+            avg_tg = round((c1["tg_tok_s"] + c2["tg_tok_s"]) / 2.0, 3)
+            peak_tg = round(max(c1["tg_tok_s"], c2["tg_tok_s"], c_code["tg_tok_s"], tw_chk["tg_tok_s"]), 3)
+            avg_pp = round((c1["pp_tok_s"] + c2["pp_tok_s"]) / 2.0, 3)
+            results[label] = {
+                "model_rel": mrel,
+                "load_ready_s": load_s,
+                "avg_tg_tok_s": avg_tg,
+                "peak_tg_tok_s": peak_tg,
+                "avg_pp_tok_s": avg_pp,
+                "code_tg_tok_s": c_code["tg_tok_s"],
+                "code_pp_tok_s": c_code["pp_tok_s"],
+                "offload": offload,
+                "run_tw": tw_chk,
+                "run_mixed": c1,
+                "run_tech": c2,
+                "run_code": c_code,
+                "thermals": therms,
+            }
+            print(
+                f"  -> {label}: load={load_s}s, avg_tg={avg_tg:.2f} tok/s (peak={peak_tg:.2f}, code={c_code['tg_tok_s']:.2f}), "
+                f"avg_pp={avg_pp:.2f} tok/s (code_pp={c_code['pp_tok_s']:.2f}), layers={offload['offloaded_layers']}"
+            )
+    finally:
+        reload_prod_35b()
+
+    Path(out_json).write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"[Round4] Saved -> {out_json}")
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser(description="ALLM 5-Stage Profiler & Optimizer")
-    ap.add_argument("--mode", required=True, choices=["trace", "placement", "threadpool", "regression", "round2-ab", "round3-gufo"])
+    ap.add_argument("--mode", required=True, choices=["trace", "placement", "threadpool", "regression", "round2-ab", "round3-gufo", "round4-hc-q4"])
     ap.add_argument("--out", default="/tmp/allm_profile_out.json")
     ap.add_argument("--placement-flags", default="--fit on --fit-target 3800,3800,3800")
     ap.add_argument("--max-tokens", type=int, default=512)
@@ -959,6 +1048,8 @@ def main():
         run_round2_ab(nodes, args.out)
     elif args.mode == "round3-gufo":
         run_round3_gufo(nodes, args.out)
+    elif args.mode == "round4-hc-q4":
+        run_round4_hc_q4(nodes, args.out)
 
 
 if __name__ == "__main__":

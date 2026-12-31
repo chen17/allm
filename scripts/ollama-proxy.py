@@ -42,6 +42,10 @@ MODEL_ALIASES = {
     "qwen4-35b-tw-ud35-vl-128k:latest": "qwen4-35b-tw-ud35-vl-64k",
     "qwen4-35b-tw-ud35-vl": "qwen4-35b-tw-ud35-vl-64k",
     "qwen4-35b-tw-ud35-vl:latest": "qwen4-35b-tw-ud35-vl-64k",
+    "qwen4-35b-tw-ud35-vl-q4_0": "qwen4-35b-tw-ud35-vl-64k",
+    "qwen4-35b-tw-ud35-vl-q4_0:latest": "qwen4-35b-tw-ud35-vl-64k",
+    "qwen4-35b-tw-ud35-vl-ud-q4_k_xl": "qwen4-35b-tw-ud35-vl-ud-q4_k_xl",
+    "qwen4-35b-tw-ud35-vl-ud-q4_k_xl:latest": "qwen4-35b-tw-ud35-vl-ud-q4_k_xl",
     "gemma-4-26b-a4b-it": "gemma-4-26b-a4b-it",
     "gemma-4-26b-a4b-it:latest": "gemma-4-26b-a4b-it",
     "gemma4:26b": "gemma-4-26b-a4b-it",
@@ -76,7 +80,8 @@ MODEL_ALIASES = {
 }
 
 OLLAMA_CATALOG = [
-    ("qwen4-35b-tw-ud35-vl-64k:latest", "qwen4-35b-tw-ud35-vl-64k", "35B", "UD-Q4_K_XL", "qwen4exp"),
+    ("qwen4-35b-tw-ud35-vl-64k:latest", "qwen4-35b-tw-ud35-vl-64k", "35B", "Q4_0", "qwen4exp"),
+    ("qwen4-35b-tw-ud35-vl-ud-q4_k_xl:latest", "qwen4-35b-tw-ud35-vl-ud-q4_k_xl", "35B", "UD-Q4_K_XL", "qwen4exp"),
     ("gemma-4-26b-a4b-it:latest", "gemma-4-26b-a4b-it", "26B", "QAT-Q4_0", "gemma4"),
     ("gemma-4-e2b-it:latest", "gemma-4-e2b-it", "E2B", "QAT-Q4_0", "gemma4"),
     ("qwen4-35b-tw-dpo-v2:latest", "qwen4-35b-tw-dpo-v2", "35B", "Q4_K_M/Q8_0", "qwen4exp"),
@@ -90,7 +95,8 @@ OLLAMA_CATALOG = [
 # Dynamic Heterogeneous Multi-Pool Scheduler State
 SCHED_LOCK = threading.Lock()
 POOL_PROFILES = {
-    "qwen4-35b-tw-ud35-vl-64k": {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": True,  "tools": True,  "seed_tps": 8.2,  "max_ctx": 131072},
+    "qwen4-35b-tw-ud35-vl-64k": {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": True,  "tools": True,  "seed_tps": 14.5, "max_ctx": 131072},
+    "qwen4-35b-tw-ud35-vl-ud-q4_k_xl": {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": True, "tools": True, "seed_tps": 11.8, "max_ctx": 131072},
     "gemma-4-26b-a4b-it":       {"tier": "flagship", "pool": "Pool 1 (2x SM8750)", "vision": True,  "tools": True,  "seed_tps": 13.0, "max_ctx": 131072},
     "qwen4-35b-tw-dpo-v2":      {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": False, "tools": True,  "seed_tps": 7.8,  "max_ctx": 131072},
     "qwen4b-tw-dpo-v2-q4_k_m":  {"tier": "fast",     "pool": "Pool 2 (MT6991Z)",   "vision": False, "tools": True,  "seed_tps": 13.0, "max_ctx": 32768},

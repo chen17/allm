@@ -34,6 +34,9 @@ UFS_KEEPWARM_MS="${UFS_KEEPWARM_MS:-0}"
 # Zero-copy pipelined SET_TENSOR (0) overlaps USB 3.2 DMA ahead of graph_compute (11.79 vs 10.28 tok/s);
 # set RPC_BATCH_COALESCE=1 only on high-RTT Wi-Fi / WAN TCP links.
 RPC_BATCH_COALESCE="${RPC_BATCH_COALESCE:-0}"
+# Default flagship 35B to KleidiAI I8MM Q4_0 when present (14.50 avg / 14.88 peak tok/s, 50.5s UFS load, bit-exact code SHA);
+# set PREFER_35B_Q4_0=0 to preload UD-Q4_K_XL instead.
+PREFER_35B_Q4_0="${PREFER_35B_Q4_0:-1}"
 LLAMA_TIMEOUT="${LLAMA_TIMEOUT:-14400}"
 RPC_DEVICE="${RPC_DEVICE:-CPU}"
 RPC_THREADS="${RPC_THREADS:-auto}"
@@ -320,8 +323,29 @@ PRE
     pool1_placement_cfg=$'fit = off\nn-gpu-layers = 99\ntensor-split = '"${POOL1_TENSOR_SPLIT:-$default_pool1_split}"
   fi
 
-  if [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf" ]; then
+  if [ "${PREFER_35B_Q4_0}" = "1" ] && [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf" ]; then
     cat << PRE >> "$PRESET_FILE"
+
+[qwen4-35b-tw-ud35-vl-64k]
+model = $MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf
+mmproj = $MODELS_DIR/qwen4-35b-tw-ud35-vl/mmproj-F16.gguf
+rpc = $pool1_rpc
+${pool1_placement_cfg}${pool1_cache_cfg}${pool1_mtp_cfg}
+PRE
+    PRELOAD_TARGETS+=("qwen4-35b-tw-ud35-vl-64k")
+    if [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf" ]; then
+      cat << PRE >> "$PRESET_FILE"
+
+[qwen4-35b-tw-ud35-vl-ud-q4_k_xl]
+model = $MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf
+mmproj = $MODELS_DIR/qwen4-35b-tw-ud35-vl/mmproj-F16.gguf
+rpc = $pool1_rpc
+${pool1_placement_cfg}${pool1_cache_cfg}${pool1_mtp_cfg}
+PRE
+    fi
+  else
+    if [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf" ]; then
+      cat << PRE >> "$PRESET_FILE"
 
 [qwen4-35b-tw-ud35-vl-64k]
 model = $MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-UD-Q4_K_XL.gguf
@@ -329,13 +353,10 @@ mmproj = $MODELS_DIR/qwen4-35b-tw-ud35-vl/mmproj-F16.gguf
 rpc = $pool1_rpc
 ${pool1_placement_cfg}${pool1_cache_cfg}${pool1_mtp_cfg}
 PRE
-    if [ "${PREFER_35B_Q4_0:-0}" != "1" ] || [ ! -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf" ]; then
       PRELOAD_TARGETS+=("qwen4-35b-tw-ud35-vl-64k")
     fi
-  fi
-
-  if [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf" ]; then
-    cat << PRE >> "$PRESET_FILE"
+    if [ -f "$MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf" ]; then
+      cat << PRE >> "$PRESET_FILE"
 
 [qwen4-35b-tw-ud35-vl-q4_0]
 model = $MODELS_DIR/qwen4-35b-tw-ud35-vl/qwen4-35b-tw-ud35-Q4_0.gguf
@@ -343,8 +364,6 @@ mmproj = $MODELS_DIR/qwen4-35b-tw-ud35-vl/mmproj-F16.gguf
 rpc = $pool1_rpc
 ${pool1_placement_cfg}${pool1_cache_cfg}${pool1_mtp_cfg}
 PRE
-    if [ "${PREFER_35B_Q4_0:-0}" = "1" ]; then
-      PRELOAD_TARGETS+=("qwen4-35b-tw-ud35-vl-q4_0")
     fi
   fi
 

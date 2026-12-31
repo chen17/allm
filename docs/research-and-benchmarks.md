@@ -554,3 +554,38 @@ Cross-referencing lessons from the open-source [`gufo-org/gufo`](https://github.
 ### 16.5 Phone UFS `1 MiB` Direct `pread` Cache I/O & Keep-Warm (`>140 s → 51.7 s` Model Load)
 - Replaced `rpc_server::set_tensor_hash`'s `400+ MiB` temporary `std::vector<uint8_t>` allocation + `std::ifstream` + `memcpy` with **`1 MiB`-aligned direct `pread()` + `posix_fadvise(POSIX_FADV_SEQUENTIAL)` straight into `tensor->data`** (plus atomic `.tmp` `1 MiB` `write()` + `rename()` on cache populate and opt-in `GGML_RPC_UFS_KEEPWARM_MS` `4 KiB` active-window pread).
 - **Measured Startup Gain**: `35B Q4_0` (`30.3 GiB`) cold-server startup from phone UFS cache dropped from **`>140 s` to `51.67 s` (`2.7×` faster, `13.64 tok/s` peak decode)**, and `35B UD-Q4_K_XL` (`34.9 GiB`) loaded in **`73.9–76.3 s`**, while shaving `~400–600 MiB` off peak phone RAM spikes during loading.
+
+
+---
+
+## 17. ARM64 NEON 4-Stream Hyper-Connections, Gated RMSNorm & 548-Barrier In-Loop Fusion + Default KleidiAI `Q4_0` (`patches/neon-hc-gated-norm-fusion.patch`)
+
+### 17.1 Bottleneck Analysis of `qwen4exp` Non-Matmul Ops & Dense `Q8_0` Bandwidth
+1. **Unvectorized Scalar `DSV4_HC_PRE` / `DSV4_HC_POST` & ~548 Extra Threadpool Barriers/Token**:
+   - `Qwen4-35B-A3B` executes **81 4-Stream Hyper-Connection modules (`hc = 4`, `n_embd = 2048`)**, **30 Gated DeltaNet blocks**, **10 QSA blocks**, and **40 MoE + Shared-Expert blocks** per token.
+   - Upstream `ggml-cpu` ran scalar loops with per-element 64-bit integer `%` and `/` divisions and `655,360` scalar `libm` `expf()` calls/token inside `ggml_compute_forward_dsv4_hc_pre_t` and `ggml_compute_forward_dsv4_hc_post_t`, left `head_mix` (`il == -1`) unfused (`8` separate nodes), parallelized `RMS_NORM` and `L2_NORM` only over `ne01` (leaving `33%–83%` of Oryon cores idle when `ne01 ∈ {1, 2, 4}`), and woke all 6 cores across full `ggml_barrier`s for tiny `1`–`68`-float gate nodes (`SIGMOID(inject) -> SCALE(2.0) -> DSV4_HC_POST`, `SCALE(1/hc) -> VIEW -> SILU`, `RMS_NORM -> MUL -> [VIEWs] -> SIGMOID -> MUL`, `SSM_CONV -> SILU`, dual `L2_NORM + L2_NORM`, `SIGMOID(shared_gate) -> MUL -> ADD`, and `ADD -> SOFTPLUS -> MUL`).
+2. **Dense `Q8_0` Weight Bandwidth Dominated `UD-Q4_K_XL` Decode**:
+   - Auditing all 912 GGUF tensors revealed that while active routed MoE experts (`8/256` per layer) stream `~669 MiB/tok`, `UD-Q4_K_XL` stored **100% of dense trunk projections** (`30× attn_qkv_gate` `765 MiB`, `output.weight` `515 MiB`, `30× ssm_out` `255 MiB`, `10× attn_q` `170 MiB`, `10× attn_output` `85 MiB`, `81× hc_*` `345 MiB`, `40× ffn_*_shexp` `127.5 MiB`) in **`Q8_0` (`2,262 MiB/tok` streamed every single token — `77%` of per-token DRAM traffic!)**. Converting all heavy 2D dense and 3D MoE matrices to KleidiAI-aligned `Q4_0` cuts per-token DRAM reads by **`>1.18 GiB/token`** while keeping `ffn_gate_inp` (`F32`) and `indexer.{q,k}_proj` (`BF16`) untouched.
+
+### 17.2 Implementation (`patches/neon-hc-gated-norm-fusion.patch`)
+- **High-Accuracy (`< 1.5 ULP`) ARM64 NEON `expf` / `sigmoid` / `silu`** (`ops.cpp`): Vectorized Cody-Waite range-reduced degree-5 polynomial + split-$2^n$ exponent reconstruction + hardware `vdivq_f32`.
+- **ARM64 NEON `DSV4_HC_PRE` & `DSV4_HC_POST` + `qwen4exp` `head_mix` Fusion**: Division-free SIMD chunk partitioning with 4-stream register accumulation (`hc == 4` fastpath) and enabled `DSV4_HC_PRE` on `il == -1` (`head_mix`).
+- **Flattened Multi-Row ARM64 NEON `RMS_NORM`, `RMS_NORM_MUL`, `RMS_NORM_GATED` & `L2_NORM`**: Flattened `(ne01 × ne02 × ne03)` across all `nth` threads with 4-accumulator NEON dot products.
+- **Byte-Span Alias-Checked In-Loop Graph Fusions (`ggml_cpu_try_fuse_ops` in `ggml-cpu.c`)**:
+  1. `RMS_NORM -> MUL(w) -> [empty VIEWs] -> UNARY(SIGMOID)(gate) -> MUL` (`30` GDN `build_norm_gated` blocks, `-90` barriers/tok)
+  2. `UNARY(SIGMOID)(inject) -> SCALE(2.0f) -> DSV4_HC_POST` (`80` `hc_combine` blocks, `-160` barriers/tok)
+  3. `SCALE(1/hc) -> [optional VIEW(lo) + sibling inject writeback] -> UNARY(SILU)` (`81` `hc_mix` blocks, `-81` barriers/tok)
+  4. `SSM_CONV -> UNARY(SILU)` (`30` GDN blocks, `-30` barriers/tok & `-50%` conv activation DRAM traffic)
+  5. Dual independent `L2_NORM + L2_NORM` (`30` GDN `q_conv`/`k_conv` pairs, `-30` barriers/tok)
+  6. `UNARY(SIGMOID)(gate) -> MUL [-> optional ADD]` (`40` MoE shared-expert gates + `10` QSA output gates, `-90` barriers/tok)
+  7. `ADD(alpha, ssm_dt) -> UNARY(SOFTPLUS) -> MUL(..., ssm_a)` (`30` GDN decay gates, `-60` barriers/tok)
+
+### 17.3 Controlled 3-Way A/B Benchmark & Quality Results (`3× SM8750`, `15,15,10`, 0 Host Compute Layers)
+
+| Variant (`allm_profiler.py --mode round4-hc-q4`) | UFS Load | Short Prefill (`avg_pp`) | Code Prefill (`pp328`) | Avg Decode (`tg140`) | Peak Decode | Code Decode (`tg200`) | Code SHA256 (`temp=0`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Q4_0` Pre-HC-Fusion (`commit 6c08e32` ref)** | `51.67 s` | `16.85 tok/s` | — | `13.36 tok/s` | `13.64 tok/s` | — | — |
+| **`R4_C`: Surgical Hybrid `UD-Q4_0` + NEON HC/Norm Fusion** *(kept `BF16` `ple_key/value` + `IQ4_NL` PLE)* | **`49.86 s`** | `13.83 tok/s` | `31.94 tok/s` | **`13.51 tok/s`** | `13.55 tok/s` | `12.82 tok/s` | **`462b26e2731cb1c2`** |
+| **`R4_B`: Pure KleidiAI `Q4_0` + NEON HC/Norm Fusion (`PREFER_35B_Q4_0=1` Default)** | **`50.45 s`** | **`20.35 tok/s` (+20.8%)** | **`39.81 tok/s` (+37.4%)** | **`14.50 tok/s` (+8.5% vs pre-fusion `Q4_0`, +84.9% vs `7.84`)** | **`14.88 tok/s` (+89.8% vs `7.84`)** | **`13.80 tok/s` (+32.0% vs `UD-Q4_K_XL`)** | **`462b26e2731cb1c2` (bit-exact vs `UD-Q4_K_XL`)** |
+
+- **Why Pure KleidiAI `Q4_0` (`R4_B`, `14.50–14.88 tok/s`) Beat Hybrid `UD-Q4_0` (`R4_C`, `13.51 tok/s`)**: Keeping `ple_key.weight` (`32 MiB`) and `ple_value.weight` (`8 MiB`) in `BF16` on `RPC0` bypassed ARM `CPU_KLEIDIAI` `I8MM` repacking (falling back to generic `BF16` `MUL_MAT`) and `IQ4_NL` non-linear lookup slowed host lazy `PLE` gather, whereas `qwen4-35b-tw-ud35-Q4_0.gguf` repacks 100% of static projections into `CPU_KLEIDIAI` / `CPU_REPACK` while preserving `F32` MoE routers (`ffn_gate_inp`), `BF16` QSA indexers (`indexer.{q,k}_proj`), bit-exact deterministic Python code output (`462b26e2731cb1c2`), neutral Traditional Chinese Taiwan alignment, and `4.1–7.8 GiB` free physical RAM per phone.

@@ -53,7 +53,7 @@ curl -L --fail -o android-ndk-r29-linux.zip \
 unzip -q android-ndk-r29-linux.zip
 ```
 
-### Apply Patches (Qualcomm Adreno 830 Vulkan MMVQ + Server-Side RPC KleidiAI/`I8MM` Repack + Persistent Threadpool/`TCP_QUICKACK` + Scatter-Gather IOV / MoE Work-Stealing / Hexagon-OpenCL RPC + Micro-RPC & MoE Trace Profiler / Active Spin-Window + Gufo-Inspired ARM64 NEON Gated DeltaNet / UFS 1 MiB Direct Cache / Adaptive Code Lookup)
+### Apply Patches (Qualcomm Adreno 830 Vulkan MMVQ + Server-Side RPC KleidiAI/`I8MM` Repack + Persistent Threadpool/`TCP_QUICKACK` + Scatter-Gather IOV / MoE Work-Stealing / Hexagon-OpenCL RPC + Micro-RPC & MoE Trace Profiler / Active Spin-Window + Gufo-Inspired ARM64 NEON Gated DeltaNet / UFS 1 MiB Direct Cache / Adaptive Code Lookup + ARM64 NEON 4-Stream Hyper-Connections & Gated RMSNorm Fusion)
 ```bash
 git -C llama.cpp apply /path/to/allm/patches/vulkan-qualcomm-mmvq.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-kleidiai-repack.patch
@@ -61,6 +61,7 @@ git -C llama.cpp apply /path/to/allm/patches/rpc-threadpool-quickack.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-iov-moe-npu.patch
 git -C llama.cpp apply /path/to/allm/patches/rpc-moe-trace-profiler.patch
 git -C llama.cpp apply /path/to/allm/patches/gufo-rpc-gdn-lookup-ufs.patch
+git -C llama.cpp apply /path/to/allm/patches/neon-hc-gated-norm-fusion.patch
 ```
 
 ### Build Host Zen 4 Libraries (`libggml-rpc.so`, `libllama.so.1.2.0`, `libllama-common.so.1.2.0`)
