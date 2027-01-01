@@ -10,8 +10,8 @@ Turn USB-connected retail Android phones and tablets (**no root required**) into
 
 | Model / Metric | Original (原始速度) | Tuned (調整後速度) | Gain (加速倍率) | Compute `tok/s/W`* | Key Tuning Highlights |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`Qwen4-35B-A3B` + VL Decode**<br>*(3× `SM8750`, `128K` ctx)* | `1.19 tok/s` *(initial)*<br>`7.84 tok/s` *(3-phone)* | **`14.50–15.06 tok/s`** | **`12.7×`**<br>*(+92% vs 3-phone)* | **`0.82 tok/s/W`**<br>*(`~18 W` phones)* | USB 3.x RNDIS + Oryon KleidiAI `I8MM` `Q4_0` + ARM64 NEON GDN & 4-Stream HC/RMSNorm 548-Barrier Fusion + Top-1024 Logits |
-| **`Qwen4-35B-A3B` Prefill (`pp`)** | `0.87 tok/s` | **`39.81–48.0+ tok/s`** | **`~46–55×`** | **`~2.2 tok/s/W`** | 4-Row `I8MM` `GEMM` + Zero-Copy Socket `SET_TENSOR` + `blk.39` Non-Logit Row Pruning |
+| **`Qwen4-35B-A3B` + VL Decode**<br>*(3× `SM8750`, `128K` ctx)* | `1.19 tok/s` *(initial)*<br>`7.84 tok/s` *(3-phone)* | **`14.50–15.48 tok/s`** | **`13.0×`**<br>*(+97% vs 3-phone)* | **`0.84 tok/s/W`**<br>*(`~18 W` phones)* | USB 3.x RNDIS + Oryon KleidiAI `I8MM` `Q4_0` + ARM64 NEON GDN & 4-Stream HC/RMSNorm Fusion + RPC QSA `KV_ROWS` + Top-1024 Logits |
+| **`Qwen4-35B-A3B` Prefill (`pp`)** | `0.87 tok/s` | **`43.0–61.1 tok/s`** *(`43.0` @ `32K`)* | **`~49–70×`** | **`~2.4 tok/s/W`** | 4-Row `I8MM` `GEMM` + RPC QSA `Flash Attention over K/V rows` (`+20%` @ `32K`) + Zero-Copy `SET_TENSOR` + `blk.39` Pruning |
 | **`Qwen4-35B` Cold Startup Load** | `> 140 s` | **`50.5 s`** *(resident: `0 s`)* | **`2.8×` faster** | — | Phone UFS `1 MiB` Direct `pread()` Cache I/O + 4-Model Resident Preload |
 | **Long-Context Multi-Turn Resume** | `33.85 s` *(1K-tok cold)* | **`6.77 s`** *(saves >99% @ 50K)* | **`5.0×–100×+`** | — | `24 GiB` Host RAM + `64 GiB` NVMe `--cache-disk` (`checkpoint-min-step=2048`) + 15 s Codex SSE Heartbeats |
 | **`Gemma-4-26B-A4B` Code Edit**<br>*(2× `SM8750`, `128K` ctx)* | `13.72 tok/s` | **`20.88 tok/s`** *(`77.1 tok/s` `pp`)* | **`+52.2%`** | **`1.67 tok/s/W`**<br>*(`~12.5 W` phones)* | MoE-Safe Adaptive `ngram-mod` Code Lookup (`97.8%` accept, `0`-byte KV rollback) |
@@ -43,7 +43,7 @@ Turn USB-connected retail Android phones and tablets (**no root required**) into
 ## Quick Start
 
 ### 1. Build / Install Binaries & Scripts
-See [`docs/build-android.md`](docs/build-android.md) to apply the 7 `patches/*.patch` files onto `llama.cpp` (`b13743`) and build the Zen 4 host libraries + Android NDK r29 ARM64 RPC bundles.
+See [`docs/build-android.md`](docs/build-android.md) to apply the 8 `patches/*.patch` files onto `llama.cpp` (`b13743`) and build the Zen 4 host libraries + Android NDK r29 ARM64 RPC bundles.
 
 ```bash
 mkdir -p ~/llama-rpc/models
@@ -67,8 +67,12 @@ chmod +x ~/llama-rpc/*.sh ~/llama-rpc/*.py
   model = "qwen4-35b-tw-ud35-vl-64k"
   model_provider = "allm"
   model_reasoning_effort = "none"
-  model_context_window = 131072
-  model_auto_compact_token_limit = 100000
+  model_reasoning_summary = "none"
+  hide_agent_reasoning = true
+  model_context_window = 65536
+  model_auto_compact_token_limit = 20000
+  tool_output_token_limit = 2500
+  web_search = "disabled"
 
   [model_providers.allm]
   name = "Android LLM"
@@ -76,6 +80,14 @@ chmod +x ~/llama-rpc/*.sh ~/llama-rpc/*.py
   wire_api = "responses"
   stream_idle_timeout_ms = 900000
   stream_max_retries = 1
+
+  # Disable cloud/desktop-only features & bundled plugins to cut ~5K–8K unused tool-schema tokens
+  [features]
+  apps = false
+  browser_use = false
+  browser_use_external = false
+  computer_use = false
+  tool_suggest = false
   ```
 - **Antigravity CLI (`agy`) via MCP**:
   ```bash
@@ -214,12 +226,13 @@ CTX_SIZE=65536 ~/llama-rpc/cluster.sh restart        # Override context window (
 ## Repository Contents
 
 - [`scripts/cluster.sh`](scripts/cluster.sh) — Auto-discovers ADB devices, configures USB RNDIS TCP, deploys/starts `ggml-rpc-server`, writes `models-preset.ini` (`128K` ctx, `q8_0` KV, `24 GiB` RAM + `64 GiB` NVMe `--cache-disk`, `PREFER_35B_Q4_0=1`), and manages `llama-server` + `ollama-proxy.py` + `dashboard.py`.
-- [`scripts/ollama-proxy.py`](scripts/ollama-proxy.py) — Zero-dependency Ollama (`/api/*`) + OpenAI (`/v1/*`, `/v1/responses`) reverse proxy with ETA-optimal multi-pool routing (`auto` / `fast`) and 15 s prefill keepalive heartbeats (`response.in_progress` for Codex).
-- [`scripts/dashboard.py`](scripts/dashboard.py) — Real-time cluster telemetry dashboard (`:11500` / `:11434/dashboard/`) with live streaming `tok/s`, Y-axis speed chart, per-phone CPU/RAM/temp/USB metrics, and zero-poll idle power saving.
+- [`scripts/ollama-proxy.py`](scripts/ollama-proxy.py) — Zero-dependency Ollama (`/api/*`) + OpenAI (`/v1/*`, `/v1/responses`) reverse proxy with ETA-optimal multi-pool routing (`auto` / `fast`), automatic Codex `/v1/responses` payload slimming (strips unsupported cloud tools, echoed historical `reasoning` items, oversized tool outputs & bounds `reasoning.effort` budgets), and 15 s prefill keepalive heartbeats (`response.in_progress` for Codex).
+- [`scripts/dashboard.py`](scripts/dashboard.py) — Real-time cluster telemetry dashboard (`:11500` / `:11434/dashboard/`) with live streaming `tok/s`, `tok/s/W` efficiency KPI, Y-axis speed chart, per-phone CPU/RAM/temp/USB metrics, and zero-poll idle power saving.
 - [`scripts/allm-mcp.py`](scripts/allm-mcp.py) — Zero-dependency MCP stdio server (`allm_chat`, `allm_models`).
 - [`scripts/optimize-phone.sh`](scripts/optimize-phone.sh) / [`scripts/restore-phone.sh`](scripts/restore-phone.sh) — Reversible non-root Android background package debloat & restore.
 - [`scripts/tune-host.sh`](scripts/tune-host.sh) — Linux host `systemd-networkd` USB RNDIS isolation & low-latency TCP `sysctl` setup.
 - [`bench/allm_profiler.py`](bench/allm_profiler.py) / [`bench/spec_bench.py`](bench/spec_bench.py) — 5-stage Micro-RPC / MoE / barrier / placement / thermal A/B benchmark suite.
+- [`patches/rpc-qsa-flash-attn-kv-rows.patch`](patches/rpc-qsa-flash-attn-kv-rows.patch) — Cross-arch wire serialization for pure-device internal `GGML_OP_CUSTOM` ops (`ggml_internal_top_k_rows`, `ggml_internal_saxpy`) over `ggml-rpc`, enabling true `O(2048)` QSA `Flash Attention over K/V rows` on RPC devices (`+20.2%` 32K prefill `35.8 → 43.0 tok/s`, `10.84–11.24 tok/s` @ 32K decode, `15.48 tok/s` `/v1/responses`).
 - [`patches/neon-hc-gated-norm-fusion.patch`](patches/neon-hc-gated-norm-fusion.patch) — ARM64 NEON `<1.5 ULP` `expf`/`sigmoid`/`silu`, division-free 4-stream `DSV4_HC_PRE`/`POST`, flattened NEON `RMS_NORM`/`L2_NORM`, and 7 alias-checked in-loop op fusions (`~548` threadpool barriers eliminated/token).
 - [`patches/gufo-rpc-gdn-lookup-ufs.patch`](patches/gufo-rpc-gdn-lookup-ufs.patch) — ARM64 NEON Row-Fused 32-Row L1-Tiled Work-Stealing Gated DeltaNet & `SSM_CONV`, `blk.39` prefill row pruning, Zero-Copy Socket `SET_TENSOR`, Phone UFS `1 MiB` Direct `pread` Cache I/O, and adaptive `ngram-mod` code lookup.
 - [`patches/rpc-moe-trace-profiler.patch`](patches/rpc-moe-trace-profiler.patch) — Micro-RPC & MoE/Barrier Profilers, On-Device Exact Top-1024 FP32 Logits RPC (`993 KB → 8.2 KB`), Content-Hash MTP Graph Cache, Dense `8×` 64B Work-Stealing, and Adaptive Spin.

@@ -41,6 +41,8 @@ LLAMA_TIMEOUT="${LLAMA_TIMEOUT:-14400}"
 RPC_DEVICE="${RPC_DEVICE:-CPU}"
 RPC_THREADS="${RPC_THREADS:-auto}"
 REASONING="${REASONING:-off}"
+REASONING_PRESERVE="${REASONING_PRESERVE:-false}"
+REASONING_BUDGET="${REASONING_BUDGET:-1024}"
 PRELOAD_MODELS="${PRELOAD_MODELS:-1}"
 MODELS_MAX="${MODELS_MAX:-auto}"
 # Minimum free physical RAM (MiB) to preserve on every Android device (avoids zram/kswapd thrashing)
@@ -291,6 +293,8 @@ parallel = 1
 flash-attn = on
 jinja = true
 reasoning = $REASONING
+reasoning-preserve = $REASONING_PRESERVE
+reasoning-budget = $REASONING_BUDGET
 PRE
 
   PRELOAD_TARGETS=()

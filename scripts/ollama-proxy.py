@@ -24,6 +24,10 @@ DASH_PORT = int(os.environ.get("DASH_PORT", "11500"))
 KEEPALIVE_INTERVAL_S = float(os.environ.get("PROXY_KEEPALIVE_S", "15"))
 MAX_STREAM_IDLE_S = float(os.environ.get("PROXY_STREAM_IDLE_MAX_S", "14400"))
 INFER_BACKEND_TIMEOUT_S = int(os.environ.get("PROXY_BACKEND_TIMEOUT_S", "14400"))
+# Codex /v1/responses context-slimming guards (prevents 13K-token runaway thinking & invalid cloud tool schemas)
+STRIP_RESPONSES_REASONING = os.environ.get("PROXY_STRIP_RESPONSES_REASONING", "1") != "0"
+MAX_TOOL_OUTPUT_CHARS = int(os.environ.get("PROXY_MAX_TOOL_OUTPUT_CHARS", "12000"))
+EFFORT_BUDGET_MAP = {"minimal": 256, "low": 512, "medium": 1024, "high": 2048, "xhigh": 4096}
 
 # Request statistics exposed at /_proxy/stats for the dashboard
 INFER_PATHS = {"/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
@@ -343,9 +347,73 @@ def utc_now_iso():
 
 
 
+def _truncate_tool_text(txt):
+    if not isinstance(txt, str) or MAX_TOOL_OUTPUT_CHARS <= 0 or len(txt) <= MAX_TOOL_OUTPUT_CHARS:
+        return txt
+    head_n = int(MAX_TOOL_OUTPUT_CHARS * 0.68)
+    tail_n = max(512, MAX_TOOL_OUTPUT_CHARS - head_n - 96)
+    omitted = len(txt) - head_n - tail_n
+    if omitted <= 0:
+        return txt
+    return f"{txt[:head_n]}\n...[truncated {omitted} chars for local KV budget]...\n{txt[-tail_n:]}"
+
+
+def slim_responses_payload(path, j):
+    """Slim OpenAI /v1/responses (Codex) payloads for local mobile-RPC inference while preserving
+    100% deterministic token prefixes across turns (so llama-server LCP KV prefix cache hits stay ~99%):
+      1. Strip non-function cloud tools ('namespace', 'web_search', etc.) unsupported by llama-server.
+      2. Strip echoed historical 'reasoning' items from stateless Responses `input` arrays.
+      3. Deterministically cap oversized `function_call_output` blobs so single `cat`/log dumps don't blow 60K KV.
+      4. Map `reasoning.effort` ('low'/'medium'/'high') to bounded `reasoning_budget_tokens` so thinking never runs 13K tokens."""
+    if not isinstance(j, dict) or not path.startswith("/v1/responses"):
+        return
+
+    if isinstance(j.get("tools"), list):
+        fn_tools = [t for t in j["tools"] if isinstance(t, dict) and t.get("type") == "function"]
+        if fn_tools:
+            j["tools"] = fn_tools
+        else:
+            j.pop("tools", None)
+
+    if isinstance(j.get("input"), list):
+        slim_input = []
+        for item in j["input"]:
+            if isinstance(item, dict):
+                itype = item.get("type")
+                if STRIP_RESPONSES_REASONING and itype == "reasoning":
+                    continue
+                if itype == "function_call_output" and MAX_TOOL_OUTPUT_CHARS > 0:
+                    out = item.get("output")
+                    if isinstance(out, str) and len(out) > MAX_TOOL_OUTPUT_CHARS:
+                        item = dict(item, output=_truncate_tool_text(out))
+                    elif isinstance(out, list):
+                        new_out = []
+                        changed = False
+                        for part in out:
+                            if isinstance(part, dict) and part.get("type") == "input_text" and isinstance(part.get("text"), str) and len(part["text"]) > MAX_TOOL_OUTPUT_CHARS:
+                                new_out.append(dict(part, text=_truncate_tool_text(part["text"])))
+                                changed = True
+                            else:
+                                new_out.append(part)
+                        if changed:
+                            item = dict(item, output=new_out)
+            slim_input.append(item)
+        j["input"] = slim_input
+
+    reasoning = j.get("reasoning")
+    if isinstance(reasoning, dict):
+        effort = str(reasoning.get("effort") or "").strip().lower()
+        if effort in ("none", "off"):
+            j["reasoning"] = {"effort": "none"}
+            j["reasoning_budget_tokens"] = 0
+        elif effort in EFFORT_BUDGET_MAP and "reasoning_budget_tokens" not in j and "thinking_budget_tokens" not in j:
+            j["reasoning_budget_tokens"] = EFFORT_BUDGET_MAP[effort]
+
+
 def normalize_system_messages(path, j):
     """Merge multiple system/developer messages into the first system/instructions slot
     so strict Jinja templates (e.g. Qwen) do not fail with 'System message must be at the beginning'."""
+    slim_responses_payload(path, j)
     def extract_text(content):
         if isinstance(content, str):
             return content

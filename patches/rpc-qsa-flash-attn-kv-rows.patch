@@ -1,0 +1,122 @@
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -431,6 +431,49 @@
+     return hash;
+ }
+ 
++// Pure device internal GGML_OP_CUSTOM ops (no client memory pointers; op_params[GGML_INTERNAL_OP_PARAMS..] are POD values).
++static const char * const rpc_internal_ops[] = {
++    nullptr,                    // 0 = unknown / client-pointer custom op
++    "ggml_internal_saxpy",      // 1
++    "ggml_internal_top_k_rows", // 2
++};
++
++static uint32_t rpc_encode_internal_op(const ggml_tensor * op) {
++    const char * id = ggml_internal_op_id(op);
++    if (id == nullptr) {
++        return 0;
++    }
++    for (uint32_t i = 1; i < sizeof(rpc_internal_ops) / sizeof(rpc_internal_ops[0]); ++i) {
++        if (strcmp(id, rpc_internal_ops[i]) == 0) {
++            return i;
++        }
++    }
++    return 0;
++}
++
++static const char * rpc_decode_internal_op(uint32_t code) {
++    if (code >= 1 && code < sizeof(rpc_internal_ops) / sizeof(rpc_internal_ops[0])) {
++        return rpc_internal_ops[code];
++    }
++    return nullptr;
++}
++
++static void rpc_copy_normalized_op_params(int32_t * dst, const ggml_tensor * t) {
++    memcpy(dst, t->op_params, GGML_MAX_OP_PARAMS);
++    if (t->op == GGML_OP_CUSTOM) {
++        const uint32_t code = rpc_encode_internal_op(t);
++        if (code != 0) {
++            ggml_custom_op_params orig;
++            memcpy(&orig, t->op_params, sizeof(orig));
++            memset(dst, 0, GGML_INTERNAL_OP_PARAMS * sizeof(int32_t));
++            // Cross-arch wire encoding without struct padding: [0]=0 (fun==NULL), [1]=n_tasks, [2]=code
++            dst[0] = 0;
++            dst[1] = orig.n_tasks;
++            dst[2] = (int32_t) code;
++        }
++    }
++}
++
+ // full layout of the op and its sources, without ids, addresses, names and buffers
+ // used as the cache key for both supports_op and get_alloc_size
+ static uint64_t op_layout_key(const ggml_tensor * op) {
+@@ -452,7 +495,7 @@
+         key[i].type = t->type;
+         if (i == 0) {
+             key[i].op = t->op;
+-            memcpy(key[i].op_params, t->op_params, sizeof(key[i].op_params));
++            rpc_copy_normalized_op_params(key[i].op_params, t);
+         }
+         for (int j = 0; j < GGML_MAX_DIMS; j++) {
+             key[i].ne[j] = t->ne[j];
+@@ -484,7 +527,7 @@
+         if (i == 0) {
+             key[i].op = t->op;
+             if (t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE) {
+-                memcpy(key[i].op_params, t->op_params, sizeof(key[i].op_params));
++                rpc_copy_normalized_op_params(key[i].op_params, t);
+             }
+         }
+         for (int j = 0; j < GGML_MAX_DIMS; j++) {
+@@ -1434,9 +1477,7 @@
+         result.nb[i] = tensor->nb[i];
+     }
+     result.op = tensor->op;
+-    for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
+-        result.op_params[i] = tensor->op_params[i];
+-    }
++    rpc_copy_normalized_op_params(result.op_params, tensor);
+     result.flags = tensor->flags;
+     for (uint32_t i = 0; i < GGML_MAX_SRC; i++) {
+         result.src[i] = reinterpret_cast<uint64_t>(tensor->src[i]);
+@@ -2156,14 +2197,15 @@
+ }
+ 
+ // a computed node and its sources must be allocated on this server
+-// the op params of these ops are client pointers: a function and its userdata, or the id string of an internal op
++// the op params of these ops are client pointers: a function and its userdata, unless it is a pure device internal op
+ static bool rpc_op_has_client_pointers(const ggml_tensor * op) {
+     switch (op->op) {
+         case GGML_OP_MAP_CUSTOM1:
+         case GGML_OP_MAP_CUSTOM2:
+         case GGML_OP_MAP_CUSTOM3:
+-        case GGML_OP_CUSTOM:
+             return true;
++        case GGML_OP_CUSTOM:
++            return rpc_encode_internal_op(op) == 0;
+         default:
+             return false;
+     }
+@@ -3039,6 +3081,22 @@
+     for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
+         result->op_params[i] = tensor->op_params[i];
+     }
++    if (result->op == GGML_OP_CUSTOM) {
++        const char * id = (tensor->op_params[0] == 0) ? rpc_decode_internal_op((uint32_t) tensor->op_params[2]) : nullptr;
++        ggml_custom_op_params p = {};
++        if (id != nullptr) {
++            p.fun      = nullptr;
++            p.n_tasks  = tensor->op_params[1];
++            p.userdata = const_cast<char *>(id);
++        } else {
++            // Non-NULL sentinel ensures ggml_internal_op_id() returns NULL and rpc_op_has_client_pointers() rejects it safely.
++            p.fun      = reinterpret_cast<ggml_custom_op_t>(static_cast<uintptr_t>(1));
++            p.n_tasks  = 0;
++            p.userdata = nullptr;
++        }
++        memset(result->op_params, 0, GGML_INTERNAL_OP_PARAMS * sizeof(int32_t));
++        memcpy(result->op_params, &p, sizeof(p));
++    }
+     result->flags = tensor->flags;
+     result->data = reinterpret_cast<void *>(tensor->data);
+     ggml_set_name(result, tensor->name);
