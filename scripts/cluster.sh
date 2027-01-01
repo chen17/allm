@@ -485,6 +485,45 @@ rpc = $pool1_rpc
 fit-target = $pool1_fit
 PRE
   fi
+
+  local glimmer_placement_cfg="fit-target = $pool1_fit"
+  if [ "$pool1_use_custom_split" = "1" ]; then
+    # 52 dense layers across 3x SM8750: 19 layers each on Native-USB3.2 RPC0/RPC1, 14 layers + output head on PCIe-switch RPC2.
+    glimmer_placement_cfg=$'fit = off\nn-gpu-layers = 99\ntensor-split = '"${GLIMMER_TENSOR_SPLIT:-19,19,14}"
+  fi
+  if [ -f "$MODELS_DIR/muse-glimmer-1.5-chips-tw-dpo/muse-glimmer-1.5-chips-tw-dpo-UD-Q4_K_XL.gguf" ]; then
+    cat << PRE >> "$PRESET_FILE"
+
+[muse-glimmer-1.5-chips-tw-dpo]
+model = $MODELS_DIR/muse-glimmer-1.5-chips-tw-dpo/muse-glimmer-1.5-chips-tw-dpo-UD-Q4_K_XL.gguf
+rpc = $pool1_rpc
+${glimmer_placement_cfg}${pool1_cache_cfg}
+reasoning-effort = low
+reasoning-budget = 64${transformer_lookup_cfg}
+PRE
+  fi
+  if [ -f "$MODELS_DIR/muse-glimmer-1.5-chips-tw-dpo/muse-glimmer-1.5-chips-tw-dpo-Q4_0.gguf" ]; then
+    cat << PRE >> "$PRESET_FILE"
+
+[muse-glimmer-1.5-chips-tw-dpo-q4_0]
+model = $MODELS_DIR/muse-glimmer-1.5-chips-tw-dpo/muse-glimmer-1.5-chips-tw-dpo-Q4_0.gguf
+rpc = $pool1_rpc
+${glimmer_placement_cfg}${pool1_cache_cfg}
+reasoning-effort = low
+reasoning-budget = 64${transformer_lookup_cfg}
+PRE
+  fi
+  if [ -f "$MODELS_DIR/muse-glimmer-1.5-chips-tw-dpo/muse-glimmer-1.5-chips-tw-dpo-UD-Q5_K_XL.gguf" ]; then
+    cat << PRE >> "$PRESET_FILE"
+
+[muse-glimmer-1.5-chips-tw-dpo-q5_k_xl]
+model = $MODELS_DIR/muse-glimmer-1.5-chips-tw-dpo/muse-glimmer-1.5-chips-tw-dpo-UD-Q5_K_XL.gguf
+rpc = $pool1_rpc
+${glimmer_placement_cfg}${pool1_cache_cfg}
+reasoning-effort = low
+reasoning-budget = 64${transformer_lookup_cfg}
+PRE
+  fi
   # Any extra .gguf files (>36 GB 50B-80B models, etc.) inherit [*] (all 5 devices!)
   for f in "$MODELS_DIR"/*.gguf; do
     [ -e "$f" ] || continue

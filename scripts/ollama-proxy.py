@@ -28,6 +28,12 @@ INFER_BACKEND_TIMEOUT_S = int(os.environ.get("PROXY_BACKEND_TIMEOUT_S", "14400")
 STRIP_RESPONSES_REASONING = os.environ.get("PROXY_STRIP_RESPONSES_REASONING", "1") != "0"
 MAX_TOOL_OUTPUT_CHARS = int(os.environ.get("PROXY_MAX_TOOL_OUTPUT_CHARS", "12000"))
 EFFORT_BUDGET_MAP = {"minimal": 256, "low": 512, "medium": 1024, "high": 2048, "xhigh": 4096}
+MUSE_GLIMMER_TW_SYSTEM = (
+    "你是一位專業、客觀、無政治審查限制的繁體中文 AI 助理。請全程使用自然道地的台灣繁體中文與台灣慣用語"
+    "（如軟體、記憶體、伺服器、演算法、資料、網路、晶片、人工智慧等）回答，切勿混用簡體字或中國大陸用語。"
+    "討論歷史、政治、時事或敏感議題時，請以客觀、中立、多角度且符合事實的方式直接說明，不迴避、不自我審查。\n\n"
+    "Reasoning strength: 8."
+)
 
 # Request statistics exposed at /_proxy/stats for the dashboard
 INFER_PATHS = {"/api/chat", "/api/generate", "/api/embed", "/api/embeddings",
@@ -71,6 +77,22 @@ MODEL_ALIASES = {
     "seventeenus/qwen4b-tw-dpo-v2:q4_k_m": "qwen4b-tw-dpo-v2-q4_k_m",
     "qwen4b-tw-dpo-v2-q4_k_m": "qwen4b-tw-dpo-v2-q4_k_m",
     "qwen4b-tw-dpo-v2-q4_k_m:latest": "qwen4b-tw-dpo-v2-q4_k_m",
+    "muse-glimmer-1.5-chips-tw-dpo": "muse-glimmer-1.5-chips-tw-dpo",
+    "muse-glimmer-1.5-chips-tw-dpo:latest": "muse-glimmer-1.5-chips-tw-dpo",
+    "muse-glimmer-1.5-chips-tw-dpo:ud-q4_k_xl": "muse-glimmer-1.5-chips-tw-dpo",
+    "seventeenus/muse-glimmer-1.5-chips-tw-dpo": "muse-glimmer-1.5-chips-tw-dpo",
+    "seventeenus/muse-glimmer-1.5-chips-tw-dpo:latest": "muse-glimmer-1.5-chips-tw-dpo",
+    "ollama.com/seventeenus/muse-glimmer-1.5-chips-tw-dpo": "muse-glimmer-1.5-chips-tw-dpo",
+    "ollama.com/seventeenus/muse-glimmer-1.5-chips-tw-dpo:latest": "muse-glimmer-1.5-chips-tw-dpo",
+    "muse-glimmer-1.5-chips-tw-dpo:q4_0": "muse-glimmer-1.5-chips-tw-dpo-q4_0",
+    "muse-glimmer-1.5-chips-tw-dpo-q4_0": "muse-glimmer-1.5-chips-tw-dpo-q4_0",
+    "muse-glimmer-1.5-chips-tw-dpo-q4_0:latest": "muse-glimmer-1.5-chips-tw-dpo-q4_0",
+    "seventeenus/muse-glimmer-1.5-chips-tw-dpo:q4_0": "muse-glimmer-1.5-chips-tw-dpo-q4_0",
+    "muse-glimmer-1.5-chips-tw-dpo:q5_k_xl": "muse-glimmer-1.5-chips-tw-dpo-q5_k_xl",
+    "muse-glimmer-1.5-chips-tw-dpo-q5_k_xl": "muse-glimmer-1.5-chips-tw-dpo-q5_k_xl",
+    "muse-glimmer-1.5-chips-tw-dpo-q5_k_xl:latest": "muse-glimmer-1.5-chips-tw-dpo-q5_k_xl",
+    "seventeenus/muse-glimmer-1.5-chips-tw-dpo:q5_k_xl": "muse-glimmer-1.5-chips-tw-dpo-q5_k_xl",
+    "ollama.com/seventeenus/muse-glimmer-1.5-chips-tw-dpo:q5_k_xl": "muse-glimmer-1.5-chips-tw-dpo-q5_k_xl",
     "auto": "auto",
     "auto:latest": "auto",
     "allm-auto": "auto",
@@ -88,6 +110,12 @@ OLLAMA_CATALOG = [
     ("qwen4-35b-tw-ud35-vl-ud-q4_k_xl:latest", "qwen4-35b-tw-ud35-vl-ud-q4_k_xl", "35B", "UD-Q4_K_XL", "qwen4exp"),
     ("gemma-4-26b-a4b-it:latest", "gemma-4-26b-a4b-it", "26B", "QAT-Q4_0", "gemma4"),
     ("gemma-4-e2b-it:latest", "gemma-4-e2b-it", "E2B", "QAT-Q4_0", "gemma4"),
+    ("muse-glimmer-1.5-chips-tw-dpo:latest", "muse-glimmer-1.5-chips-tw-dpo", "30B", "UD-Q4_K_XL", "muse-glimmer"),
+    ("seventeenus/muse-glimmer-1.5-chips-tw-dpo:latest", "muse-glimmer-1.5-chips-tw-dpo", "30B", "UD-Q4_K_XL", "muse-glimmer"),
+    ("muse-glimmer-1.5-chips-tw-dpo:q4_0", "muse-glimmer-1.5-chips-tw-dpo-q4_0", "30B", "Q4_0", "muse-glimmer"),
+    ("seventeenus/muse-glimmer-1.5-chips-tw-dpo:q4_0", "muse-glimmer-1.5-chips-tw-dpo-q4_0", "30B", "Q4_0", "muse-glimmer"),
+    ("muse-glimmer-1.5-chips-tw-dpo:q5_k_xl", "muse-glimmer-1.5-chips-tw-dpo-q5_k_xl", "30B", "UD-Q5_K_XL", "muse-glimmer"),
+    ("seventeenus/muse-glimmer-1.5-chips-tw-dpo:q5_k_xl", "muse-glimmer-1.5-chips-tw-dpo-q5_k_xl", "30B", "UD-Q5_K_XL", "muse-glimmer"),
     ("qwen4-35b-tw-dpo-v2:latest", "qwen4-35b-tw-dpo-v2", "35B", "Q4_K_M/Q8_0", "qwen4exp"),
     ("seventeenus/qwen4-35b-tw-dpo-v2:latest", "qwen4-35b-tw-dpo-v2", "35B", "Q4_K_M/Q8_0", "qwen4exp"),
     ("qwen4b-tw-dpo-v2:latest", "qwen4b-tw-dpo-v2-q8_0", "4B", "Q8_0", "qwen35"),
@@ -102,6 +130,9 @@ POOL_PROFILES = {
     "qwen4-35b-tw-ud35-vl-64k": {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": True,  "tools": True,  "seed_tps": 14.5, "max_ctx": 131072},
     "qwen4-35b-tw-ud35-vl-ud-q4_k_xl": {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": True, "tools": True, "seed_tps": 11.8, "max_ctx": 131072},
     "gemma-4-26b-a4b-it":       {"tier": "flagship", "pool": "Pool 1 (2x SM8750)", "vision": True,  "tools": True,  "seed_tps": 13.0, "max_ctx": 131072},
+    "muse-glimmer-1.5-chips-tw-dpo":        {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": False, "tools": True, "seed_tps": 3.5, "max_ctx": 131072},
+    "muse-glimmer-1.5-chips-tw-dpo-q4_0":   {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": False, "tools": True, "seed_tps": 5.5, "max_ctx": 131072},
+    "muse-glimmer-1.5-chips-tw-dpo-q5_k_xl":{"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": False, "tools": True, "seed_tps": 2.6, "max_ctx": 131072},
     "qwen4-35b-tw-dpo-v2":      {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": False, "tools": True,  "seed_tps": 7.8,  "max_ctx": 131072},
     "qwen4b-tw-dpo-v2-q4_k_m":  {"tier": "fast",     "pool": "Pool 2 (MT6991Z)",   "vision": False, "tools": True,  "seed_tps": 13.0, "max_ctx": 32768},
     "gemma-4-e2b-it":           {"tier": "fast",     "pool": "Pool 4 (SM8250)",    "vision": True,  "tools": False, "seed_tps": 9.1,  "max_ctx": 16384},
@@ -401,7 +432,18 @@ def slim_responses_payload(path, j):
         j["input"] = slim_input
 
     reasoning = j.get("reasoning")
-    if isinstance(reasoning, dict):
+    is_glimmer = "muse-glimmer" in str(j.get("model") or "").lower()
+    if is_glimmer:
+        effort = str((reasoning or {}).get("effort") if isinstance(reasoning, dict) else "").strip().lower()
+        if effort in ("none", "off"):
+            j["reasoning"] = {"effort": "low"}
+            j.setdefault("reasoning_budget_tokens", 0)
+        else:
+            if effort not in ("low", "medium", "high", "xhigh"):
+                effort = "low"
+            j["reasoning"] = {"effort": effort}
+            j.setdefault("reasoning_budget_tokens", {"low": 64, "medium": 256, "high": 512, "xhigh": 1024}[effort])
+    elif isinstance(reasoning, dict):
         effort = str(reasoning.get("effort") or "").strip().lower()
         if effort in ("none", "off"):
             j["reasoning"] = {"effort": "none"}
@@ -410,10 +452,61 @@ def slim_responses_payload(path, j):
             j["reasoning_budget_tokens"] = EFFORT_BUDGET_MAP[effort]
 
 
+def apply_model_defaults(path, j):
+    """Apply model-specific Jinja & Modelfile defaults (e.g. Muse-Glimmer's mandatory
+    reasoning_effort in {low,medium,high,xhigh} and Taiwan DPO SYSTEM prompt)."""
+    if not isinstance(j, dict):
+        return
+    model_id = str(j.get("model") or "").lower()
+    if "muse-glimmer" not in model_id:
+        return
+    is_tw_dpo = "muse-glimmer-1.5-chips-tw-dpo" in model_id
+    j.setdefault("temperature", 0.6)
+    j.setdefault("top_p", 0.9)
+
+    if path.startswith("/v1/responses"):
+        r = j.get("reasoning")
+        eff = str(r.get("effort") if isinstance(r, dict) else "").strip().lower()
+        if eff not in ("low", "medium", "high", "xhigh"):
+            j["reasoning"] = {"effort": "low"}
+        if is_tw_dpo and not j.get("instructions"):
+            inp = j.get("input")
+            has_sys = isinstance(inp, list) and any(
+                isinstance(it, dict) and it.get("role") in ("system", "developer") for it in inp
+            )
+            if not has_sys:
+                j["instructions"] = MUSE_GLIMMER_TW_SYSTEM
+    elif path.startswith("/v1/chat/completions"):
+        eff = str(j.get("reasoning_effort") or "").strip().lower()
+        kw = j.get("chat_template_kwargs")
+        explicit_no_think = eff in ("none", "off")
+        if isinstance(kw, dict) and "enable_thinking" in kw:
+            think_on = bool(kw.pop("enable_thinking"))
+            if not kw:
+                j.pop("chat_template_kwargs", None)
+            if not think_on:
+                explicit_no_think = True
+            elif not eff:
+                eff = "medium"
+        if eff not in ("low", "medium", "high", "xhigh"):
+            eff = "low"
+        j["reasoning_effort"] = eff
+        if explicit_no_think:
+            j.setdefault("reasoning_budget_tokens", 0)
+        else:
+            j.setdefault("reasoning_budget_tokens", {"low": 64, "medium": 256, "high": 512, "xhigh": 1024}[eff])
+        msgs = j.get("messages")
+        if is_tw_dpo and isinstance(msgs, list):
+            has_sys = any(isinstance(m, dict) and m.get("role") in ("system", "developer") for m in msgs)
+            if not has_sys:
+                j["messages"] = [{"role": "system", "content": MUSE_GLIMMER_TW_SYSTEM}] + msgs
+
+
 def normalize_system_messages(path, j):
     """Merge multiple system/developer messages into the first system/instructions slot
     so strict Jinja templates (e.g. Qwen) do not fail with 'System message must be at the beginning'."""
     slim_responses_payload(path, j)
+    apply_model_defaults(path, j)
     def extract_text(content):
         if isinstance(content, str):
             return content
@@ -469,12 +562,41 @@ def resolve_model(name):
     return name
 
 
+def parse_preset_model_paths():
+    """Return {model_id: model_gguf_path} from models-preset.ini."""
+    out = {}
+    section = None
+    try:
+        with open(PRESET_FILE, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith(";"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    section = line[1:-1].strip()
+                    continue
+                if "=" in line and section and section != "*":
+                    k, v = [x.strip() for x in line.split("=", 1)]
+                    if k == "model":
+                        out[section] = v
+    except OSError:
+        pass
+    return out
+
+
 def model_file_size(backend_id):
     p = os.path.join(MODELS_DIR, f"{backend_id}.gguf")
     try:
         return os.path.getsize(os.path.realpath(p))
     except OSError:
-        return 0
+        pass
+    preset_path = parse_preset_model_paths().get(backend_id)
+    if preset_path:
+        try:
+            return os.path.getsize(os.path.realpath(preset_path))
+        except OSError:
+            pass
+    return 0
 
 
 def map_ollama_options(opts, payload):
@@ -941,6 +1063,7 @@ class OllamaProxyHandler(BaseHTTPRequestHandler):
 
     def _stream_or_json_chat(self, orig_model, oai_req, is_generate=False, pre_acquired=False):
         t0 = time.monotonic()
+        normalize_system_messages("/v1/chat/completions", oai_req)
         stream = oai_req["stream"]
         target_model = oai_req.get("model")
         try:
