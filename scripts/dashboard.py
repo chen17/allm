@@ -55,7 +55,7 @@ SLOW_SCRIPT = r"""
 echo "tc=$(cat {cpu_zones} 2>/dev/null | tr '\n' ' ')"
 echo "tg=$(cat {gpu_zones} 2>/dev/null | tr '\n' ' ')"
 dumpsys battery 2>/dev/null | grep -E '^ *(level|temperature|status|AC powered|USB powered):' | sed 's/^ *//; s/: */=/'
-echo "ip=$(ip -4 -o addr show rndis0 2>/dev/null | cut -d' ' -f7)"
+echo "ip=$(ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^(rndis|usb|ncm)[0-9]*$/ {print $4; exit}')"
 """
 
 # Once per phone: identity + which thermal zones to read later.
@@ -697,7 +697,7 @@ async function tick(){
  const kpiTgVal=curTps?`${curTps.toFixed(2)} tok/s`:'—';
  const kpiPpLbl=live&&live.phase==='pp'&&live.pp_tps?'即時 Prompt (進行中)':'上次 Prompt';
  const kpiPpVal=live&&live.pp_tps?`${live.pp_tps.toFixed(1)} tok/s`:(last.pp_tps?`${last.pp_tps.toFixed(1)} tok/s`:'—');
- const estPhoneW=/35b/i.test(curMdl)?18.0:/26b/i.test(curMdl)?12.5:6.0;
+ const estPhoneW=/35b|glimmer/i.test(curMdl)?18.0:/26b/i.test(curMdl)?12.5:6.0;
  const hostBoardW=(host.power_w||22)+8.0;
  const effVal=curTps?`${(curTps/estPhoneW).toFixed(2)} tok/s/W`:'—';
  const effSub=curTps?`<div class="mut" style="font-size:11px;margin-top:2px">手機 ~${estPhoneW}W · 含主機 ${(curTps/(estPhoneW+hostBoardW)).toFixed(2)}</div>`:'';

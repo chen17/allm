@@ -1,6 +1,6 @@
 # allm — Android Phone Cluster for Local LLM Inference
 
-Turn USB-connected retail Android phones and tablets (**no root required**) into a heterogeneous distributed memory & compute cluster (`80 GB` total LPDDR5X/5 RAM) for `llama.cpp` (`llama-server`), exposed over LAN as a drop-in **Ollama + OpenAI + Codex + MCP + Web UI** endpoint on port `11434` — with **0 AI layers running on the Linux host**.
+Turn USB-connected retail Android phones and tablets (**no root required**) into a heterogeneous distributed memory & compute cluster (`88 GB` total LPDDR5X RAM, 100% ARMv9 `KleidiAI + I8MM`) for `llama.cpp` (`llama-server`), exposed over LAN as a drop-in **Ollama + OpenAI + Codex + MCP + Web UI** endpoint on port `11434` — with **0 AI layers running on the Linux host**.
 
 ---
 
@@ -16,8 +16,8 @@ Turn USB-connected retail Android phones and tablets (**no root required**) into
 | **Long-Context Multi-Turn Resume** | `33.85 s` *(1K-tok cold)* | **`6.77 s`** *(saves >99% @ 50K)* | **`5.0×–100×+`** | — | `24 GiB` Host RAM + `64 GiB` NVMe `--cache-disk` (`checkpoint-min-step=2048`) + 15 s Codex SSE Heartbeats |
 | **`Gemma-4-26B-A4B` Code Edit**<br>*(2× `SM8750`, `128K` ctx)* | `13.72 tok/s` | **`20.88 tok/s`** *(`77.1 tok/s` `pp`)* | **`+52.2%`** | **`1.67 tok/s/W`**<br>*(`~12.5 W` phones)* | MoE-Safe Adaptive `ngram-mod` Code Lookup (`97.8%` accept, `0`-byte KV rollback) |
 | **`Qwen-4B` Single-Phone**<br>*(1× `SM8750`)* | `3.44 tok/s` decode<br>`2.33 tok/s` prefill | **`17.26 tok/s` decode**<br>**`974.2 tok/s` prefill** | **`5.0×` decode**<br>**`418×` prefill** | **`2.88 tok/s/W`**<br>*(`~6.0 W` HTP0)* | Single-Phone Pinning + KleidiAI `I8MM` RPC Repack (`16.97`) / Qualcomm Hexagon v79 HMX NPU RPC (`HTP0`) |
-| **`Gemma-4-E2B` + VL Single-Phone**<br>*(1× `SM8750` / `SM8250`)* | `~7.9 tok/s` *(Vulkan)* | **`27.71 tok/s` decode**<br>**`1,312.0 tok/s` prefill** | **`3.5×` decode**<br>**`5.1×` prefill** | **`5.04 tok/s/W`**<br>*(`~5.5 W` HTP0)* | Qualcomm Hexagon v79 HMX NPU (`HTP0`) over patched `ggml-rpc` (`9.14 tok/s` resident on `SM8250` tablet) |
-| **6-Device 4-Pool Aggregate** | `1.19–7.84 tok/s` | **`~44.8 tok/s` concurrent** | **`5.7×–37×`** | **`1.32 tok/s/W`**<br>*(`~34 W` 6 nodes)* | 4 Resident Models Across All 6 Android Devices (`Pool 1..4` ETA-Optimal Router) |
+| **`Gemma-4-E2B` + VL Single-Phone**<br>*(1× `SM8750` / `SM8550`)* | `~7.9 tok/s` *(Vulkan)* | **`27.71 tok/s` decode**<br>**`1,312.0 tok/s` prefill** | **`3.5×` decode**<br>**`5.1×` prefill** | **`5.04 tok/s/W`**<br>*(`~5.5 W` HTP0)* | Qualcomm Hexagon v79 HMX NPU (`HTP0`) over patched `ggml-rpc` (**`20.75 tok/s`** resident CPU `I8MM` on `SM8550` Pool 4) |
+| **6-Device 4-Pool Aggregate** | `1.19–7.84 tok/s` | **`~61.4 tok/s` concurrent** | **`7.8×–51×`** | **`1.70 tok/s/W`**<br>*(`~36 W` 6 nodes)* | 4 Resident Models Across All 6 ARMv9 Android Devices (`Pool 1..4` ETA-Optimal Router) |
 
 *\*`tok/s/W` (`= tokens / Joule`) above reflects Android compute-device power (screens & radios off; pipeline-parallel `-sm layer` runs 1 phone active at a time = ~33% duty cycle/phone → `~18 W` across 3× `SM8750`). Including the `amd` Zen 4 host coordinator (`21.9 W` measured APU PPT, `~30 W` host board → `~48 W` total wall power), 35B whole-system efficiency is **`0.31 tok/s/W`** (or **`~0.65 tok/s/W`** with a `5 W` SBC host).*
 
@@ -117,23 +117,23 @@ chmod +x ~/llama-rpc/*.sh ~/llama-rpc/*.py
              ┌───────────────────────────┐ ┌───────┐ ┌───────┐ ┌───────┐
              │   Pool 1 (RPC0..RPC2)     │ │Pool 2 │ │Pool 3 │ │Pool 4 │
              │  3× SM-F9680 / SM-F968B   │ │ RPC3  │ │ RPC4  │ │ RPC5  │
-             │  Snapdragon 8 Elite 16GB  │ │MT6991Z│ │SM8550 │ │SM8250 │
-             │  48 GB LPDDR5X (35B+VL)   │ │ 12 GB │ │ 12 GB │ │ 8 GB  │
+             │  Snapdragon 8 Elite 16GB  │ │SM8650 │ │MT6991Z│ │SM8550 │
+             │  48 GB LPDDR5X (35B+VL)   │ │ 16 GB │ │ 12 GB │ │ 12 GB │
              │  Resident: 35B / Gemma26B │ │4B Q4KM│ │4B Q8_0│ │Gemma2B│
              └───────────────────────────┘ └───────┘ └───────┘ └───────┘
 ```
 
-### 1. Android Compute Nodes (80 GB Total RAM / ~54.5 GiB Usable)
+### 1. Android Compute Nodes (88 GB Total LPDDR5X RAM / ~60.5 GiB Usable)
 
-All nodes run stock retail Android (`user/release-keys`, locked bootloader, **no root**) with `ggml-rpc-server -d CPU -c` over dedicated USB 3.0 SuperSpeed (`5000M`) RNDIS links:
+All 6 nodes run stock retail Android (`user/release-keys`, locked bootloader, **no root**) with 100% ARMv9 `KleidiAI + I8MM` `ggml-rpc-server -p 25052 -d CPU -c` over dedicated USB 3.0 SuperSpeed (`5000M`) RNDIS links:
 
 | Node / Pool | Device | SoC & CPU Microarchitecture | ISA & RPC Kernel Path | Memory Config (64-bit, 4×16-bit) | Peak Memory BW | Effective LLM BW* | Single-Node 4B `Q4_K_M` (`pp64` / `tg32`) |
 | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: |
 | **`RPC0–RPC2` (×3)**<br>Pool 1 (35B + VL) | Samsung `SM-F9680` ×2, `SM-F968B` ×1 | **Snapdragon 8 Elite (`SM8750`)**<br>2× Oryon-L @ 4.47 GHz + 6× Oryon-M @ 3.53 GHz | ARMv8.7-A<br>`KleidiAI` + `I8MM` (`-t 6`) | **16 GB** each (48 GB)<br>LPDDR5X-9600 / 10667 (`4800–5333 MHz`) | **`76.8–85.3 GB/s`**<br>(per phone) | **`46.3 GB/s`**<br>(54–60% peak) | **`81.39` / `16.97 tok/s`** |
-| **`RPC3` (×1)**<br>Pool 2 (Fast 4B) | Samsung `SM-X936B` | **Dimensity 9400+ (`MT6991Z`)**<br>1× X925 @ 3.73 GHz + 3× X4 @ 3.30 GHz + 4× A720 @ 2.40 GHz | ARMv9.2-A (128b SVE2)<br>`KleidiAI` + `I8MM` (`-t 6`) | **12 GB**<br>LPDDR5X-9600 / 10667 (`4800–5333 MHz`) | **`76.8–85.3 GB/s`** | **`31.4 GB/s`**<br>(37–41% peak) | **`54.59` / `11.49 tok/s`** |
-| **`RPC4` (×1)**<br>Pool 3 (4B `Q8_0`) | Samsung `SM-X910` | **Snapdragon 8 Gen 2 (`SM8550`)**<br>1× X3 @ 3.36 GHz + 4× A715/A710 @ 2.80 GHz + 3× A510 @ 2.02 GHz | ARMv9.0-A<br>`KleidiAI` + `I8MM` (`-t 5`) | **12 GB**<br>LPDDR5X-8533 (`4266 MHz`) | **`68.3 GB/s`** | **`23.5 GB/s`**<br>(34% peak) | **`43.14` / `8.60 tok/s`** |
-| **`RPC5` (×1)**<br>Pool 4 / 6-Node | Samsung `SM-T970` | **Snapdragon 865+ (`SM8250`)**<br>1× A77 @ 3.09 GHz + 3× A77 @ 2.42 GHz + 4× A55 @ 1.80 GHz | ARMv8.2-A<br>`DotProd` `SDOT` (`-t 4`) | **8 GB**<br>LPDDR5-5500 (`2750 MHz`) | **`44.0 GB/s`** | **`14.4 GB/s`**<br>(33% peak) | **`24.71` / `5.28 tok/s`** |
-| **6-Node Total** | **3 Phones + 3 Tablets** | **48 ARM64 Cores** (33 Big/Prime threads active) | Auto-dispatched (`I8MM` / `DotProd`) | **80 GB Marketed**<br>(`73.6 GiB` physical, **`~54.5 GiB` free**) | **`~419–453 GB/s`**<br>(aggregate) | **`~208 GB/s`**<br>(aggregate) | **Up to 4 Concurrent Resident Models** |
+| **`RPC3` (×1)**<br>Pool 2 (4B `64K`) | vivo `V2330`<br>*(X Fold3 Pro)* | **Snapdragon 8 Gen 3 (`SM8650`)**<br>1× X4 @ 3.30 GHz + 3× A720 @ 3.15 GHz + 2× A720 @ 2.96 GHz + 2× A520 @ 2.27 GHz | ARMv9.0-A<br>`KleidiAI` + `I8MM` (`-t 6`, `0xfc`) | **16 GB**<br>LPDDR5X-8533 (`4266 MHz`) | **`68.3 GB/s`** | **`34.5 GB/s`**<br>(51% peak) | **`61.03` / `12.63 tok/s`**<br>*(`12.86` resident)* |
+| **`RPC4` (×1)**<br>Pool 3 (4B `Q8_0` `32K`) | Samsung `SM-X936B` | **Dimensity 9400+ (`MT6991Z`)**<br>1× X925 @ 3.73 GHz + 3× X4 @ 3.30 GHz + 4× A720 @ 2.40 GHz | ARMv9.2-A (128b SVE2)<br>`KleidiAI` + `I8MM` (`-t 6`) | **12 GB**<br>LPDDR5X-9600 / 10667 (`4800–5333 MHz`) | **`76.8–85.3 GB/s`** | **`31.4 GB/s`**<br>(37–41% peak) | **`54.59` / `11.49 tok/s`**<br>*(`10.77` `Q8_0` res.)* |
+| **`RPC5` (×1)**<br>Pool 4 (`E2B` `32K`) | Samsung `SM-X910` | **Snapdragon 8 Gen 2 (`SM8550`)**<br>1× X3 @ 3.36 GHz + 4× A715/A710 @ 2.80 GHz + 3× A510 @ 2.02 GHz | ARMv9.0-A<br>`KleidiAI` + `I8MM` (`-t 5`, `0xf8`) | **12 GB**<br>LPDDR5X-8533 (`4266 MHz`) | **`68.3 GB/s`** | **`23.5 GB/s`**<br>(34% peak) | **`43.14` / `8.60 tok/s`**<br>*(`20.75` `E2B` res.)* |
+| **6-Node Total** | **4 Phones + 2 Tablets** | **48 ARM64 Cores** (35 Big/Prime threads active) | **100% ARMv9 `KleidiAI + I8MM`** | **88 GB Marketed**<br>(`81.0 GiB` physical, **`~60.5 GiB` free**) | **`~443–478 GB/s`**<br>(aggregate) | **`~228 GB/s`**<br>(aggregate) | **4 Concurrent Resident Models (`~61.4 tok/s`)** |
 
 *\*Effective LLM BW = `2.73 GB` (`2.54 GiB` `qwen4b-tw-dpo-v2-q4_k_m` weights streamed per token) × sustained single-device `tg32` `tok/s` over USB RNDIS RPC.*
 
@@ -169,20 +169,22 @@ Full engineering deep-dive: [`docs/research-and-benchmarks.md`](docs/research-an
 | **`qwen4-35b-tw-ud35-vl-64k` (`Q4_0` Default)** (30.3 GB KleidiAI `Q4_0` + VL) | **Same + ARM64 NEON 4-Stream Hyper-Connections (`DSV4_HC_PRE`/`POST`) & Gated RMSNorm / 548-Barrier In-Loop Fusion** | **`20.35–39.81+ tok/s`** (`+21–41%` short/code `pp`) | **`14.50 tok/s`** (**`14.39–14.88`**; **`15.06` live**) | **+84.9% avg / +92.1% live decode** (`7.84 → 15.06`), **`50.5 s` UFS load**, bit-exact code SHA256 (`462b26e2731cb1c2`) |
 | **`gemma-4-26b-a4b-it`** (13.6 GB QAT `Q4_0` MoE + VL) | **2 native-USB3.2 phones (`RPC0,RPC1` `SM8750`)**, **MoE 4-Row `GEMM` + Zero-Copy RPC + Adaptive `ngram-mod` Code Lookup** (`128K ctx`) | **`70.42–77.11 tok/s`** (`pp2898`/`pp256`) | **`13.72 tok/s`** (**`20.88 tok/s` on code edits**) | **+52.2% code-edit decode (`13.72 → 20.88 tok/s`, `97.8%` `134/137` accept)** via 0-byte KV rollback |
 | **`muse-glimmer-1.5-chips-tw-dpo`** (27.9B Dense: `14.6 GiB` `UD-Q4_K_XL` / `14.9 GiB` `Q4_0` / `20.3 GiB` `UD-Q5_K_XL`) | **3 phones (`19,19,14` `SM8750` split)**, **KleidiAI `I8MM` (`:q4_0`) + Adaptive `ngram-mod` Code Lookup** (`128K ctx`, `3:1` SWA) | **`18.21–25.00 tok/s`** (`:q4_0`)<br>`14.11` (`UD-Q4_K_XL`) / `10.14` (`:q5_k_xl`) | **`2.88–2.98 tok/s` AR**<br>**`4.26 tok/s` code (`:q4_0`)** | **+48.9% code-edit decode (`2.86 → 4.26 tok/s`, `88–97%` accept)**; ~99% single-stream LPDDR5X BW (`15.7 GB / 46.3 GB/s`) |
-| **4-Pool Parallel (`auto` + 3× `fast`)** | **All 6 devices active simultaneously** (`Pool 1 35B` + `Pool 2 4B` + `Pool 4 E2B` + `Pool 3 4B Q8_0`) | Concurrent multi-pool | **`37.89–44.8 tok/s` aggregate** | **4.7–5.7× cluster decode throughput** via ETA-optimal heterogeneous proxy router |
+| **4-Pool Parallel (`auto` + 3× `fast`)** | **All 6 ARMv9 devices active simultaneously** (`Pool 1 35B` `17.14` + `Pool 2 SM8650 4B` `12.76` + `Pool 3 MT6991Z 4B Q8_0` `10.75` + `Pool 4 SM8550 E2B` `20.73`) | Concurrent multi-pool | **`61.38 tok/s` aggregate** | **7.8× cluster decode throughput** (`+37%` vs `44.8` on `80 GB` cluster; `30.2 GiB` RAM still free!) |
 | **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 phone (`SM8750`)**, **Qualcomm Hexagon v79 HMX NPU (`HTP0`) over patched `ggml-rpc`** | **`1,311.95 tok/s`** (`pp128`) | **`27.71 tok/s`** (`26.98` HTTP) | **5.1× faster RPC prefill & +11% decode** vs Oryon CPU RPC (`3,842.6` / `40.23` native on-device; `<= 2.8 GiB` cDSP vmem) |
 | **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 phone (`SM8750`)**, **Adreno 830 OpenCL (`GPUOpenCL` SOA) over patched `ggml-rpc`** | **`740.37 tok/s`** (`pp128`) | **`20.17–21.62 tok/s`** | **3.5× faster** than Adreno Vulkan (`6.5 GiB` usable VRAM/phone, `1 GiB` max buffer) |
 | **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 phone (`RPC0` `SM8750`)**, **KleidiAI `I8MM` Repack** (`-t 6`) | **`244.02–274.82 tok/s`** (`pp256`) | **`24.87 tok/s`** | 100% `CPU_KLEIDIAI` (275 tensors repacked) |
-| **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 tablet (`RPC5` `SM8250` S865+)**, **KleidiAI `DotProd` + Persistent Pool** (`-t 4`) | **`103.18 tok/s`** (`pp64`) | **`8.88–9.14 tok/s`** | **+13% to +26%** faster with persistent threadpool (Pool 4 resident) |
+| **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | **1 tablet (`RPC5` `SM8550` S8 Gen 2)**, **KleidiAI `I8MM` + `ngram-mod`** (`-t 5`, `0xf8`, `32K ctx`) | **`58.76–160+ tok/s`** | **`20.75 tok/s`** | **+127% faster** than old `SM8250` Pool 4 (`9.14 tok/s`; `195.5` / `16.79` raw `llama-bench` on `SM8650`) |
+| **`gemma-4-e2b-it`** (2.65 GB QAT `Q4_0` + VL) | *Historical*: 1 tablet (`SM8250` S865+ 8 GB), KleidiAI `DotProd` (`-t 4`) | `103.18 tok/s` (`pp64`) | `8.88–9.14 tok/s` | Replaced by `vivo V2330` (`SM8650` 16 GB) + `SM8550` (`12 GB`) |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** (2.7 GB Dense) | 2 phones, `adb forward`, Vulkan | `2.33 tok/s` | `3.44 tok/s` | Cross-phone split overhead |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | 2 phones, USB RNDIS, Vulkan | `3.61 tok/s` | `3.88 tok/s` | |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 phone pinned (`RPC0`)**, USB RNDIS, **Oryon CPU `-t 6`** | **`21.57–54.92 tok/s`** | **`15.86 tok/s`** | **4.6×** gen (faster than host 8600G CPU!) |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | Same + **ARM `I8MM` RPC Weight Repack** (`SM8750`, `-t 6`) | **`81.39 tok/s`** (`pp64`) | **`16.97 tok/s`** | **+89%** prefill, **+45%** gen vs un-repacked |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 phone (`SM8750`)**, **Qualcomm Hexagon v79 HMX NPU (`HTP0`) over patched `ggml-rpc`** | **`974.18 tok/s`** (`pp128`) | **`17.26 tok/s`** | **12.0× faster RPC prefill** (`81.39 → 974.18 tok/s`) & faster decode while Oryon CPU idles |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 phone (`RPC3` `vivo V2330` `SM8650` S8 Gen 3, 16 GB)**, **ARM `I8MM` RPC Repack** (`-t 6`, `0xfc`, `64K ctx`) | **`61.03–61.36 tok/s`** (`pp64`) | **`12.63–12.86 tok/s`** | **+51% decode & +95% prefill** after unlocking Vivo `vivo-vperf-hal` `480 MHz` screen-sleep cap (`svc power stayon usb`) |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 device (`MT6991` Dimensity 9400+)**, **ARM `I8MM` RPC Repack + Persistent Pool** (`-t 6`, `Q8_0` KV, `7.4-zen4`) | **`54.59 tok/s`** (`pp64`) | **`12.72–13.06 tok/s`** | **4.28×** faster prefill & **+33%** gen vs Mali-G925 Vulkan (`12.75`/`9.80`) |
 | **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 device (`SM8550` Snapdragon 8 Gen 2)**, **ARM `I8MM` RPC Repack** (`-t 5`) | **`43.14 tok/s`** (`pp64`) | **`8.60 tok/s`** | 5 big cores (`1×X3 + 4×A715/A710`) > `-t 6` (`37.63`/`8.14`) |
-| **`qwen4b-tw-dpo-v2-q4_k_m`** | **1 device (`SM8250` Snapdragon 865+)**, **ARMv8.2 `DotProd` Repack** (`-t 4`) | **`24.71 tok/s`** (`pp64`) | **`5.28 tok/s`** | 4× Cortex-A77 cores (`phone-bundle-vk-v82`) |
-| **`qwen4b-tw-dpo-v2-q8_0`** (4.5 GB Dense) | **1 phone pinned (`RPC0`, `SM8750`)**, **KleidiAI `I8MM` RPC Repack** | **`198.56 tok/s`** (`pp64`) | **`11.57–12.22 tok/s`** | **4.48×** prefill (`44.36 → 198.56 tok/s`) |
+| **`qwen4b-tw-dpo-v2-q4_k_m`** | *Historical*: 1 device (`SM8250` Snapdragon 865+ 8 GB), ARMv8.2 `DotProd` (`-t 4`) | `24.71 tok/s` (`pp64`) | `5.28 tok/s` | 4× Cortex-A77 cores (`phone-bundle-vk-v82`) |
+| **`qwen4b-tw-dpo-v2-q8_0`** (4.5 GB Dense) | **1 phone pinned (`RPC0`, `SM8750`)**, **KleidiAI `I8MM` RPC Repack** | **`198.56 tok/s`** (`pp64`) | **`11.57–12.22 tok/s`** | **4.48×** prefill (`44.36 → 198.56 tok/s`; **`155.4` / `9.06` on `SM8650`, `10.77` resident on `MT6991Z` Pool 3**) |
 
 ### 2. Think ON vs. No-Think (`reasoning = off`) Comparison
 

@@ -113,6 +113,19 @@ CANDIDATES=(
   com.samsung.accessory.budsunitemgr
   com.samsung.android.networkdiagnostic
   com.samsung.android.dqagent
+  com.google.android.apps.youtube.music
+  com.google.android.videos
+  com.google.android.apps.tachyon
+  com.vivo.browser
+  com.vivo.email
+  com.vivo.tips
+  com.vivo.appstore
+  com.bbk.appstore
+  com.vivo.game
+  com.vivo.music
+  com.android.bbkmusic
+  com.vivo.video
+  com.vivo.weather
 )
 
 TARGETS=("$@")
@@ -151,11 +164,19 @@ for dev in "${TARGETS[@]}"; do
     fi
   done
 
+  brand=$(adb -s "$dev" shell "getprop ro.product.brand" 2>/dev/null | tr -d '\r')
+  vivo_stayon=""
+  if [ "${brand,,}" = "vivo" ]; then
+    vivo_stayon="svc power stayon usb 2>/dev/null || true; settings put system screen_brightness_mode 0 2>/dev/null || true; settings put system screen_brightness 1 2>/dev/null || true; input keyevent 224 2>/dev/null || true"
+  fi
+
   adb -s "$dev" shell "
     svc bluetooth disable 2>/dev/null || true
     svc nfc disable 2>/dev/null || true
     svc wifi disable 2>/dev/null || true
     cmd location set-location-enabled false 2>/dev/null || true
+    device_config put activity_manager max_phantom_processes 2147483647 2>/dev/null || true
+    settings put global settings_enable_monitor_phantom_procs false 2>/dev/null || true
     settings put global window_animation_scale 0 2>/dev/null || true
     settings put global transition_animation_scale 0 2>/dev/null || true
     settings put global animator_duration_scale 0 2>/dev/null || true
@@ -163,6 +184,7 @@ for dev in "${TARGETS[@]}"; do
     settings put global restricted_device_performance \"0, 0\" 2>/dev/null || true
     settings put global ram_expand_size 0 2>/dev/null || true
     settings put system aod_mode 0 2>/dev/null || true
+    $vivo_stayon
     am kill-all 2>/dev/null || true
   " >/dev/null 2>&1 || true
 

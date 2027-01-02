@@ -133,10 +133,10 @@ POOL_PROFILES = {
     "muse-glimmer-1.5-chips-tw-dpo":        {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": False, "tools": True, "seed_tps": 3.5, "max_ctx": 131072},
     "muse-glimmer-1.5-chips-tw-dpo-q4_0":   {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": False, "tools": True, "seed_tps": 5.5, "max_ctx": 131072},
     "muse-glimmer-1.5-chips-tw-dpo-q5_k_xl":{"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": False, "tools": True, "seed_tps": 2.6, "max_ctx": 131072},
-    "qwen4-35b-tw-dpo-v2":      {"tier": "flagship", "pool": "Pool 1 (3x SM8750)", "vision": False, "tools": True,  "seed_tps": 7.8,  "max_ctx": 131072},
-    "qwen4b-tw-dpo-v2-q4_k_m":  {"tier": "fast",     "pool": "Pool 2 (MT6991Z)",   "vision": False, "tools": True,  "seed_tps": 13.0, "max_ctx": 32768},
-    "gemma-4-e2b-it":           {"tier": "fast",     "pool": "Pool 4 (SM8250)",    "vision": True,  "tools": False, "seed_tps": 9.1,  "max_ctx": 16384},
-    "qwen4b-tw-dpo-v2-q8_0":    {"tier": "fast",     "pool": "Pool 3 (SM8550)",    "vision": False, "tools": True,  "seed_tps": 8.0,  "max_ctx": 16384},
+    "qwen4-35b-tw-dpo-v2":      {"tier": "flagship", "pool": "Pool 1 (3x SM8750)",      "vision": False, "tools": True,  "seed_tps": 7.8,  "max_ctx": 131072},
+    "qwen4b-tw-dpo-v2-q4_k_m":  {"tier": "fast",     "pool": "Pool 2 (SM8650 16GB)",    "vision": False, "tools": True,  "seed_tps": 12.8, "max_ctx": 65536},
+    "qwen4b-tw-dpo-v2-q8_0":    {"tier": "fast",     "pool": "Pool 3 (MT6991Z 12GB)",   "vision": False, "tools": True,  "seed_tps": 10.8, "max_ctx": 32768},
+    "gemma-4-e2b-it":           {"tier": "fast",     "pool": "Pool 4 (SM8550 12GB)",    "vision": True,  "tools": False, "seed_tps": 20.7, "max_ctx": 32768},
 }
 SCHED_STATE = {
     mid: {

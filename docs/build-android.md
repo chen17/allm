@@ -185,7 +185,7 @@ adb -s <SERIAL> shell "uname -r; dumpsys SurfaceFlinger | grep -i Adreno | head 
 
 # Profile per-op Vulkan timings on a phone RPC node
 GGML_VK_PERF_LOGGER=1 GGML_VK_PERF_LOGGER_FREQUENCY=10 \
-  ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d Vulkan0 -c
+  ./ggml-rpc-server -H 0.0.0.0 -p 25052 -d Vulkan0 -c
 
 # Run 5-stage Micro-RPC Trace, MoE Expert/Layer/Barrier Profiler, Layer Placement, Threadpool, Round-2 A/B & Regression Suite
 python3 /path/to/allm/bench/allm_profiler.py --mode trace --out /tmp/allm_trace.json

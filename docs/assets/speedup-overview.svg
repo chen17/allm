@@ -26,7 +26,7 @@
     ALLM Android Cluster — Original vs. Tuned Performance (0 Host AI Compute)
   </text>
   <text x="32" y="65" fill="#9ca3af" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">
-    6 Retail Non-Root Android Devices over USB 3.x RNDIS · 80 GB Total LPDDR5X/5 RAM
+    6 Retail Non-Root ARMv9 Android Devices over USB 3.x RNDIS · 88 GB Total LPDDR5X RAM
   </text>
 
   <!-- Legend -->
@@ -38,73 +38,71 @@
   <!-- Divider -->
   <line x1="32" y1="82" x2="888" y2="82" stroke="#1f2937" stroke-width="1.5"/>
 
-  <!-- Gridlines for Decode Chart (0 to 50 tok/s mapped to x=285..705, scale = 8.4 px per tok/s) -->
+  <!-- Gridlines for Decode Chart (0 to 60 tok/s mapped to x=285..675, scale = 6.5 px per tok/s) -->
   <g stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4">
     <line x1="285" y1="96" x2="285" y2="392"/>
-    <line x1="369" y1="96" x2="369" y2="392"/>
-    <line x1="453" y1="96" x2="453" y2="392"/>
-    <line x1="537" y1="96" x2="537" y2="392"/>
-    <line x1="621" y1="96" x2="621" y2="392"/>
-    <line x1="705" y1="96" x2="705" y2="392"/>
+    <line x1="383" y1="96" x2="383" y2="392"/>
+    <line x1="480" y1="96" x2="480" y2="392"/>
+    <line x1="578" y1="96" x2="578" y2="392"/>
+    <line x1="675" y1="96" x2="675" y2="392"/>
   </g>
   <g fill="#64748b" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" text-anchor="middle">
     <text x="285" y="410">0</text>
-    <text x="369" y="410">10</text>
-    <text x="453" y="410">20</text>
-    <text x="537" y="410">30</text>
-    <text x="621" y="410">40</text>
-    <text x="705" y="410">50 tok/s</text>
+    <text x="383" y="410">15</text>
+    <text x="480" y="410">30</text>
+    <text x="578" y="410">45</text>
+    <text x="675" y="410">60 tok/s</text>
   </g>
 
-  <!-- Row 1: Qwen4-35B-A3B Decode (1.19 -> 15.06 tok/s) -->
+  <!-- Row 1: Qwen4-35B-A3B Decode (1.19 -> 15.48 tok/s) -->
   <text x="32" y="120" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Qwen4-35B-A3B + VL (Decode)</text>
-  <text x="32" y="138" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">3× SM8750 · 128K ctx · Q4_0 + NEON GDN/HC</text>
-  <rect x="285" y="106" width="10" height="13" rx="3" fill="#475569"/>
-  <text x="302" y="117" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">1.19 tok/s (initial) · 7.84 (3-phone base)</text>
-  <rect x="285" y="123" width="127" height="17" rx="4" fill="url(#bar35b)"/>
-  <text x="420" y="136" fill="#34d399" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">15.06 tok/s (14.50 avg)</text>
+  <text x="32" y="138" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">3× SM8750 · 128K ctx · Q4_0 + NEON GDN/HC + QSA</text>
+  <rect x="285" y="106" width="8" height="13" rx="3" fill="#475569"/>
+  <text x="300" y="117" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">1.19 tok/s (initial) · 7.84 (3-phone base)</text>
+  <rect x="285" y="123" width="101" height="17" rx="4" fill="url(#bar35b)"/>
+  <text x="394" y="136" fill="#34d399" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">15.48 tok/s (14.50–17.1)</text>
   <rect x="788" y="112" width="100" height="26" rx="13" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
-  <text x="838" y="129" fill="#6ee7b7" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" text-anchor="middle">12.7× faster</text>
+  <text x="838" y="129" fill="#6ee7b7" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" text-anchor="middle">13.0× faster</text>
 
   <!-- Row 2: Gemma-4-26B-A4B Code Decode (13.72 -> 20.88 tok/s) -->
   <text x="32" y="178" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Gemma-4-26B-A4B (Code Edit)</text>
   <text x="32" y="196" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">2× SM8750 · 128K ctx · Adaptive ngram-mod</text>
-  <rect x="285" y="164" width="115" height="13" rx="3" fill="#475569"/>
-  <text x="407" y="175" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">13.72 tok/s</text>
-  <rect x="285" y="181" width="175" height="17" rx="4" fill="url(#barFast)"/>
-  <text x="468" y="194" fill="#38bdf8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">20.88 tok/s (77.1 pp)</text>
+  <rect x="285" y="164" width="89" height="13" rx="3" fill="#475569"/>
+  <text x="381" y="175" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">13.72 tok/s</text>
+  <rect x="285" y="181" width="136" height="17" rx="4" fill="url(#barFast)"/>
+  <text x="429" y="194" fill="#38bdf8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">20.88 tok/s (77.1 pp)</text>
   <rect x="788" y="170" width="100" height="26" rx="13" fill="#0c4a6e" stroke="#38bdf8" stroke-width="1"/>
   <text x="838" y="187" fill="#7dd3fc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" text-anchor="middle">+52.2%</text>
 
   <!-- Row 3: Qwen-4B Single-Node Decode (3.44 -> 17.26 tok/s) -->
   <text x="32" y="236" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Qwen-4B Dense (Decode)</text>
-  <text x="32" y="254" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">1× SM8750 · KleidiAI I8MM / Hexagon HTP0</text>
-  <rect x="285" y="222" width="29" height="13" rx="3" fill="#475569"/>
-  <text x="321" y="233" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">3.44 tok/s</text>
-  <rect x="285" y="239" width="145" height="17" rx="4" fill="url(#barFast)"/>
-  <text x="438" y="252" fill="#38bdf8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">17.26 tok/s (974 pp)</text>
+  <text x="32" y="254" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">1× SM8750 / SM8650 · KleidiAI I8MM / HTP0</text>
+  <rect x="285" y="222" width="22" height="13" rx="3" fill="#475569"/>
+  <text x="314" y="233" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">3.44 tok/s</text>
+  <rect x="285" y="239" width="112" height="17" rx="4" fill="url(#barFast)"/>
+  <text x="405" y="252" fill="#38bdf8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">17.26 tok/s (974 pp)</text>
   <rect x="788" y="228" width="100" height="26" rx="13" fill="#0c4a6e" stroke="#38bdf8" stroke-width="1"/>
   <text x="838" y="245" fill="#7dd3fc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" text-anchor="middle">5.0× faster</text>
 
   <!-- Row 4: Gemma-4-E2B Single-Node Decode (7.9 -> 27.71 tok/s) -->
   <text x="32" y="294" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">Gemma-4-E2B + VL (Decode)</text>
-  <text x="32" y="312" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">1× SM8750 · Hexagon v79 HMX NPU RPC</text>
-  <rect x="285" y="280" width="66" height="13" rx="3" fill="#475569"/>
-  <text x="358" y="291" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">7.90 tok/s (Vulkan)</text>
-  <rect x="285" y="297" width="233" height="17" rx="4" fill="url(#barFast)"/>
-  <text x="526" y="310" fill="#38bdf8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">27.71 tok/s (1,312 pp)</text>
+  <text x="32" y="312" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">1× SM8750 NPU / SM8550 Pool 4 (20.8 res.)</text>
+  <rect x="285" y="280" width="51" height="13" rx="3" fill="#475569"/>
+  <text x="343" y="291" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">7.90 tok/s (Vulkan)</text>
+  <rect x="285" y="297" width="180" height="17" rx="4" fill="url(#barFast)"/>
+  <text x="473" y="310" fill="#38bdf8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">27.71 tok/s (1,312 pp)</text>
   <rect x="788" y="286" width="100" height="26" rx="13" fill="#0c4a6e" stroke="#38bdf8" stroke-width="1"/>
   <text x="838" y="303" fill="#7dd3fc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" text-anchor="middle">3.5× faster</text>
 
-  <!-- Row 5: 6-Node 4-Pool Concurrent Aggregate Decode (7.84 -> 44.8 tok/s) -->
+  <!-- Row 5: 6-Node 4-Pool Concurrent Aggregate Decode (7.84 -> 61.4 tok/s) -->
   <text x="32" y="352" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700">6-Device 4-Pool Aggregate</text>
-  <text x="32" y="370" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">All 6 Android Nodes Active (35B + 2×4B + E2B)</text>
-  <rect x="285" y="338" width="66" height="13" rx="3" fill="#475569"/>
-  <text x="358" y="349" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">7.84 tok/s (single-pool)</text>
-  <rect x="285" y="355" width="376" height="17" rx="4" fill="url(#barPool)"/>
-  <text x="669" y="368" fill="#f472b6" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">44.8 tok/s</text>
+  <text x="32" y="370" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">All 6 ARMv9 Nodes Active (35B + 2×4B + E2B)</text>
+  <rect x="285" y="338" width="51" height="13" rx="3" fill="#475569"/>
+  <text x="343" y="349" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">7.84 tok/s (single-pool)</text>
+  <rect x="285" y="355" width="399" height="17" rx="4" fill="url(#barPool)"/>
+  <text x="692" y="368" fill="#f472b6" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">61.4 tok/s</text>
   <rect x="788" y="344" width="100" height="26" rx="13" fill="#4c1d95" stroke="#c084fc" stroke-width="1"/>
-  <text x="838" y="361" fill="#e9d5ff" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" text-anchor="middle">5.7× cluster</text>
+  <text x="838" y="361" fill="#e9d5ff" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="700" text-anchor="middle">7.8× cluster</text>
 
   <!-- Bottom KPI Pill Cards (4 cards: Prefill, Cold Load, Warm Cache, Energy Efficiency tok/W) -->
   <rect x="32" y="428" width="202" height="52" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>

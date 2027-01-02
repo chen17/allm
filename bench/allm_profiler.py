@@ -30,6 +30,7 @@ BUNDLE_DIR = BASE_DIR / "phone-bundle-vk"
 MODELS_DIR = Path(os.environ.get("MODELS_DIR", str(BASE_DIR / "models")))
 REMOTE_DIR = "/data/local/tmp/llama-rpc-vk"
 BENCH_PORT = int(os.environ.get("ALLM_BENCH_PORT", "11439"))
+BASE_RPC_PORT = int(os.environ.get("BASE_RPC_PORT", "25052"))
 PROD_BACKEND_PORT = int(os.environ.get("LLAMA_BACKEND_PORT", "11435"))
 PROD_PROXY_PORT = int(os.environ.get("PROXY_PORT", "11434"))
 
@@ -125,7 +126,7 @@ def discover_top3_nodes():
             "for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do "
             "[ -r \"$f\" ] || continue; v=$(cat \"$f\"); "
             "[ \"$v\" -gt \"$maxf\" ] && maxf=\"$v\"; "
-            "if [ \"$v\" -gt 2200000 ]; then sumb=$((sumb + v/1000)); big=$((big + 1)); fi; "
+            "if [ \"$v\" -gt 2350000 ]; then sumb=$((sumb + v/1000)); big=$((big + 1)); fi; "
             "done; echo \"$maxf $sumb $big\"; "
             "ip -4 -o addr show rndis0 2>/dev/null | awk '{print $4}' | cut -d/ -f1",
             timeout=10,
@@ -180,7 +181,7 @@ def http_json(url, payload=None, timeout=180):
 
 
 def unload_prod_35b():
-    """Unload qwen4-35b-tw-ud35-vl-64k on prod :11435 so RPC0..RPC2 :50052 accept our bench client."""
+    """Unload qwen4-35b-tw-ud35-vl-64k on prod :11435 so RPC0..RPC2 accept our bench client."""
     try:
         models = http_json(f"http://127.0.0.1:{PROD_BACKEND_PORT}/v1/models", timeout=5)
         for m in models.get("data", []):
@@ -260,7 +261,7 @@ def restart_phone_rpc(
         )
         start_cmd = (
             f"nohup sh -c 'cd {REMOTE_DIR} && {env_str} "
-            f"exec ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d CPU -t {threads} -c' "
+            f"exec ./ggml-rpc-server -H 0.0.0.0 -p {BASE_RPC_PORT} -d CPU -t {threads} -c' "
             f"</dev/null >{REMOTE_DIR}/rpc.log 2>&1 &"
         )
         adb(s, start_cmd, timeout=10)
@@ -434,7 +435,7 @@ def parse_json_tag_lines(text, tag):
 def run_stage1_and_stage2(nodes, out_json):
     unload_prod_35b()
     ensure_phone_bundle(nodes)
-    rpc_csv = ",".join(f"{n['rndis_ip']}:50052" for n in nodes)
+    rpc_csv = ",".join(f"{n['rndis_ip']}:{BASE_RPC_PORT}" for n in nodes)
 
     results = {
         "nodes": [
@@ -510,7 +511,7 @@ def run_stage1_and_stage2(nodes, out_json):
 def run_stage3_placement(nodes, out_json):
     unload_prod_35b()
     ensure_phone_bundle(nodes)
-    rpc_csv = ",".join(f"{n['rndis_ip']}:50052" for n in nodes)
+    rpc_csv = ",".join(f"{n['rndis_ip']}:{BASE_RPC_PORT}" for n in nodes)
 
     #Profiling OFF so throughput numbers have zero instrumentation overhead
     restart_phone_rpc(nodes, threads=6, poll=50, spin_ms=0, rpc_profile=0, moe_profile=0)
@@ -573,7 +574,7 @@ def run_stage3_placement(nodes, out_json):
 def run_stage4_threadpool(nodes, placement_flags, out_json):
     unload_prod_35b()
     ensure_phone_bundle(nodes)
-    rpc_csv = ",".join(f"{n['rndis_ip']}:50052" for n in nodes)
+    rpc_csv = ",".join(f"{n['rndis_ip']}:{BASE_RPC_PORT}" for n in nodes)
 
     configs = [
         {"name": "t6_poll50_spin0_off", "threads": 6, "poll": 50, "spin_ms": 0, "cpumask": "off", "strict": 0, "prio": 0},
@@ -696,7 +697,7 @@ def run_round2_ab(nodes, out_json):
     """Isolated A/B benchmark of Dense Work-Stealing + Adaptive Spin, Top-K Logits, and Cached MTP."""
     unload_prod_35b()
     ensure_phone_bundle(nodes)
-    rpc_csv = ",".join(f"{n['rndis_ip']}:50052" for n in nodes)
+    rpc_csv = ",".join(f"{n['rndis_ip']}:{BASE_RPC_PORT}" for n in nodes)
 
     restart_phone_rpc(
         nodes,
@@ -816,7 +817,7 @@ def run_round3_gufo(nodes, out_json):
     """
     unload_prod_35b()
     ensure_phone_bundle(nodes)
-    rpc_csv = ",".join(f"{n['rndis_ip']}:50052" for n in nodes)
+    rpc_csv = ",".join(f"{n['rndis_ip']}:{BASE_RPC_PORT}" for n in nodes)
 
     restart_phone_rpc(
         nodes,
@@ -944,7 +945,7 @@ def run_round4_hc_q4(nodes, out_json):
     """
     unload_prod_35b()
     ensure_phone_bundle(nodes)
-    rpc_csv = ",".join(f"{n['rndis_ip']}:50052" for n in nodes)
+    rpc_csv = ",".join(f"{n['rndis_ip']}:{BASE_RPC_PORT}" for n in nodes)
 
     restart_phone_rpc(
         nodes,

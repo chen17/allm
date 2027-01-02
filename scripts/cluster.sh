@@ -52,7 +52,8 @@ if [ "$RPC_DEVICE" = "Vulkan0" ]; then
 else
   FIT_TARGET="${FIT_TARGET:-3800}"
 fi
-BASE_RPC_PORT="${BASE_RPC_PORT:-50052}"
+# Port 25052 avoids both Linux ip_local_port_range (32768-60999) and vendor ip_local_reserved_ports (e.g. Vivo IMS 50010-50061)
+BASE_RPC_PORT="${BASE_RPC_PORT:-25052}"
 USE_RNDIS="${USE_RNDIS:-1}"
 REMOTE_DIR="/data/local/tmp/llama-rpc-vk"
 
@@ -96,7 +97,7 @@ port_is_listening() {
 ensure_rndis_ip() {
   local dev="$1"
   local ipaddr
-  ipaddr=$(timeout 3 adb -s "$dev" shell "ip -4 -o addr show rndis0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null | tr -d '\r' || true)
+  ipaddr=$(timeout 3 adb -s "$dev" shell "ip -4 -o addr show 2>/dev/null | awk '\$2 ~ /^(rndis|usb|ncm)[0-9]*\$/ {split(\$4,a,\"/\"); print a[1]; exit}'" 2>/dev/null | tr -d '\r' || true)
   if [ -z "$ipaddr" ] && [ "$USE_RNDIS" = "1" ]; then
     if host_has_usb_lock; then
       echo "[cluster] WARN: Kernel usb_hub_wq/rtnl lock detected; skipping USB RNDIS re-enum on $dev (using adb forward fallback)." >&2
@@ -106,7 +107,7 @@ ensure_rndis_ip() {
     timeout 4 adb -s "$dev" shell "svc usb setFunctions rndis" >/dev/null 2>&1 || true
     for _ in $(seq 1 12); do
       sleep 1
-      ipaddr=$(timeout 3 adb -s "$dev" shell "ip -4 -o addr show rndis0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null | tr -d '\r' || true)
+      ipaddr=$(timeout 3 adb -s "$dev" shell "ip -4 -o addr show 2>/dev/null | awk '\$2 ~ /^(rndis|usb|ncm)[0-9]*\$/ {split(\$4,a,\"/\"); print a[1]; exit}'" 2>/dev/null | tr -d '\r' || true)
       if [ -n "$ipaddr" ] && ping -c 1 -W 1 "$ipaddr" >/dev/null 2>&1; then
         break
       fi
@@ -117,6 +118,8 @@ ensure_rndis_ip() {
   fi
 }
 
+# 2.35 GHz threshold cleanly separates out-of-order big/Prime cores from in-order A520/A510/A55 little cores
+# (e.g. SM8650 A520 @ 2.27 GHz -> excluded, leaving 6 big/Prime cores; SM8750/MT6991Z -> 8; SM8550 -> 5; SM8250 -> 4).
 count_big_cores() {
   local dev="$1"
   local big
@@ -125,7 +128,7 @@ count_big_cores() {
     for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
       [ -r "$f" ] || continue
       v=$(cat "$f" 2>/dev/null || echo 0)
-      [ "$v" -gt 2200000 ] && n=$((n + 1))
+      [ "$v" -gt 2350000 ] && n=$((n + 1))
     done
     echo "$n"
   ' </dev/null 2>/dev/null | tr -d '\r' || true)
@@ -193,7 +196,7 @@ rank_heterogeneous_devices() {
           [ -r "$f" ] || continue
           v=$(cat "$f" 2>/dev/null || echo 0)
           [ "$v" -gt "$maxf" ] && maxf="$v"
-          [ "$v" -gt 2200000 ] && sumb=$((sumb + v / 1000))
+          [ "$v" -gt 2350000 ] && sumb=$((sumb + v / 1000))
         done
         printf "%s %s %s %s\n" "${mem:-0}" "$i8" "$maxf" "$sumb"
       ' </dev/null 2>/dev/null | tr -d '\r' || echo "0 0 0 0")
@@ -384,16 +387,20 @@ PRE
     fi
   fi
 
-  # Pool 2: RPC3 dedicated fast 4B model when >=4 devices; otherwise shares RPC0 on demand
+  # Pool 2: RPC3 dedicated fast 4B model when >=4 devices (e.g. 16 GB SM8650 @ 64K ctx); otherwise shares RPC0 on demand
   if [ -f "$MODELS_DIR/qwen4b-tw-dpo-v2-q4_k_m.gguf" ]; then
     if [ "$n_devs" -ge 4 ]; then
+      local pool2_ctx=32768
+      if [ "${mems[3]:-0}" -ge 14000 ]; then
+        pool2_ctx=65536
+      fi
       cat << PRE >> "$PRESET_FILE"
 
 [qwen4b-tw-dpo-v2-q4_k_m]
 model = $MODELS_DIR/qwen4b-tw-dpo-v2-q4_k_m.gguf
 rpc = ${rpcs[3]}
 fit-target = ${fits[3]}
-ctx-size = 32768
+ctx-size = $pool2_ctx
 PRE
     else
       cat << PRE >> "$PRESET_FILE"
@@ -406,16 +413,20 @@ PRE
     fi
   fi
 
-  # Pool 3: RPC4 dedicated Q8_0 / utility model when >=5 devices; otherwise RPC3/RPC0 on demand
+  # Pool 3: RPC4 dedicated Q8_0 / utility model when >=5 devices (e.g. 12 GB MT6991Z @ 32K ctx); otherwise RPC3/RPC0 on demand
   if [ -f "$MODELS_DIR/qwen4b-tw-dpo-v2-q8_0.gguf" ]; then
     if [ "$n_devs" -ge 5 ]; then
+      local pool3_ctx=16384
+      if [ "${mems[4]:-0}" -ge 10500 ]; then
+        pool3_ctx=32768
+      fi
       cat << PRE >> "$PRESET_FILE"
 
 [qwen4b-tw-dpo-v2-q8_0]
 model = $MODELS_DIR/qwen4b-tw-dpo-v2-q8_0.gguf
 rpc = ${rpcs[4]}
-fit-target = 4800
-ctx-size = 16384
+fit-target = ${fits[4]}
+ctx-size = $pool3_ctx
 PRE
     elif [ "$n_devs" -eq 4 ]; then
       cat << PRE >> "$PRESET_FILE"
@@ -458,9 +469,15 @@ PRE
   if [ -f "$MODELS_DIR/gemma-4-e2b-it/gemma-4-E2B-it-Q4_0.gguf" ]; then
     local gemma_e2b_rpc="${rpcs[0]}"
     local gemma_e2b_fit="${fits[0]}"
+    local gemma_e2b_ctx=16384
     if [ "$n_devs" -ge 6 ]; then
       gemma_e2b_rpc="${rpcs[5]}"
-      gemma_e2b_fit="2800"
+      if [ "${mems[5]:-0}" -ge 10500 ]; then
+        gemma_e2b_fit="${fits[5]}"
+        gemma_e2b_ctx=32768
+      else
+        gemma_e2b_fit="2800"
+      fi
     elif [ "$n_devs" -ge 4 ]; then
       gemma_e2b_rpc="${rpcs[3]}"
       gemma_e2b_fit="${fits[3]}"
@@ -472,7 +489,7 @@ model = $MODELS_DIR/gemma-4-e2b-it/gemma-4-E2B-it-Q4_0.gguf
 mmproj = $MODELS_DIR/gemma-4-e2b-it/mmproj-gemma-4-E2B-it-Q8_0.gguf
 rpc = $gemma_e2b_rpc
 fit-target = $gemma_e2b_fit
-ctx-size = 16384${transformer_lookup_cfg}
+ctx-size = ${gemma_e2b_ctx}${transformer_lookup_cfg}
 PRE
   fi
 
@@ -564,8 +581,9 @@ start_all() {
       continue
     fi
 
-    local model
+    local model brand
     model=$(adb -s "$dev" shell "getprop ro.product.model" 2>/dev/null | tr -d '\r')
+    brand=$(adb -s "$dev" shell "getprop ro.product.brand" 2>/dev/null | tr -d '\r')
 
     local dev_bundle="$BUNDLE_DIR"
     local dev_rpc_device="$RPC_DEVICE"
@@ -610,7 +628,13 @@ start_all() {
     dev_threads=$(detect_threads "$dev")
     dev_total_mib=$(adb -s "$dev" shell "awk '/^MemTotal:/ {printf \"%d\", \$2/1024}' /proc/meminfo 2>/dev/null" </dev/null | tr -d '\r' || echo 0)
 
-    adb -s "$dev" shell "settings put global sem_enhanced_cpu_responsiveness 1 2>/dev/null || true; settings put global restricted_device_performance '0, 0' 2>/dev/null || true; pkill -f '[g]gml-rpc-server' 2>/dev/null || true; am kill-all 2>/dev/null || true" >/dev/null 2>&1 || true
+    # Vivo OriginOS/FuntouchOS vivo-vperf-hal caps X4 Prime to 480 MHz and A720 to 1.28 GHz when screen sleeps;
+    # keeping USB stay-on awake at minimum brightness=1 (<0.1 W OLED lockscreen) unlocks full 3.30 GHz clocks.
+    local vivo_stayon_cmd=""
+    if [ "${brand,,}" = "vivo" ]; then
+      vivo_stayon_cmd="svc power stayon usb 2>/dev/null || true; settings put system screen_brightness_mode 0 2>/dev/null || true; settings put system screen_brightness 1 2>/dev/null || true; input keyevent 224 2>/dev/null || true;"
+    fi
+    adb -s "$dev" shell "${vivo_stayon_cmd} device_config put activity_manager max_phantom_processes 2147483647 2>/dev/null || true; settings put global settings_enable_monitor_phantom_procs false 2>/dev/null || true; settings put global sem_enhanced_cpu_responsiveness 1 2>/dev/null || true; settings put global restricted_device_performance '0, 0' 2>/dev/null || true; pkill -f '[g]gml-rpc-server' 2>/dev/null || true; am kill-all 2>/dev/null || true" >/dev/null 2>&1 || true
     for _ in $(seq 1 10); do
       adb -s "$dev" shell "pgrep -f '[g]gml-rpc-server'" >/dev/null 2>&1 || break
       sleep 0.5
@@ -619,13 +643,13 @@ start_all() {
     local dev_fit
     dev_fit=$(calc_device_fit_target "$dev")
 
-    # Stage 4 optimal threadpool defaults: on 8-big-core flagship SoCs (SM8750 Oryon / MT6991Z),
-    # isolate cpu0..1 for USB RNDIS softirq (cpumask=auto -> cpu2..7) and enable 110 ms active-window
-    # spin on multi-phone pipeline nodes to prevent inter-token C-state/DVFS clock collapse (0% CPU when idle).
+    # Stage 4 optimal threadpool defaults: on 5..8-big-core ARMv9 SoCs (SM8750 / MT6991Z / SM8650 / SM8550),
+    # cpumask=auto pins worker threads to the top-frequency big/Prime cores and leaves cpu0..1 (or little cores)
+    # dedicated to USB RNDIS softirqs; 110 ms active-window spin runs on the 3-node multi-phone pipeline.
     local dev_cpumask="${RPC_CPUMASK:-}"
     local dev_spin_ms="${RPC_SPIN_MS:-}"
     if [ -z "$dev_cpumask" ]; then
-      if [ "${dev_big_cores:-0}" -ge 8 ]; then
+      if [ "${dev_big_cores:-0}" -ge 5 ]; then
         dev_cpumask="auto"
       else
         dev_cpumask="off"
@@ -641,17 +665,17 @@ start_all() {
 
     local rpc_env="ADSP_LIBRARY_PATH=$dev_remote_dir LD_LIBRARY_PATH=$dev_remote_dir HOME=$dev_remote_dir XDG_CACHE_HOME=$dev_remote_dir/cache GGML_HEXAGON_MBUF=${HEXAGON_MBUF:-1024M:1024M:2400M} GGML_RPC_POLL=${RPC_POLL:-50} GGML_RPC_SPIN_MS=$dev_spin_ms GGML_RPC_SPIN_ADAPTIVE=${RPC_SPIN_ADAPTIVE:-1} GGML_RPC_CPUMASK=$dev_cpumask GGML_RPC_STRICT_CPU=${RPC_STRICT_CPU:-0} GGML_RPC_PRIO=${RPC_PRIO:-0} GGML_RPC_UFS_KEEPWARM_MS=$UFS_KEEPWARM_MS GGML_RPC_PROFILE=${RPC_PROFILE:-0} GGML_RPC_PROFILE_EVERY=${RPC_PROFILE_EVERY:-40} GGML_MOE_PROFILE=${MOE_PROFILE:-0} GGML_MOE_PROFILE_EVERY=${MOE_PROFILE_EVERY:-40}"
     if [ -n "$rndis_ip" ]; then
-      echo "[cluster] Starting RPC ($dev_rpc_device -t $dev_threads, spin=${dev_spin_ms}ms, mask=$dev_cpumask, fit-target=${dev_fit}MiB) on $dev ($model) -> direct USB RNDIS ${rndis_ip}:50052..."
-      adb -s "$dev" shell "nohup sh -c 'cd $dev_remote_dir && $rpc_env exec ./ggml-rpc-server -H 0.0.0.0 -p 50052 -d $dev_rpc_device -t $dev_threads -c' </dev/null >$dev_remote_dir/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
-      rpc_list+=("${rndis_ip}:50052")
+      echo "[cluster] Starting RPC ($dev_rpc_device -t $dev_threads, spin=${dev_spin_ms}ms, mask=$dev_cpumask, fit-target=${dev_fit}MiB) on $dev ($model) -> direct USB RNDIS ${rndis_ip}:${BASE_RPC_PORT}..."
+      adb -s "$dev" shell "nohup sh -c 'cd $dev_remote_dir && $rpc_env exec ./ggml-rpc-server -H 0.0.0.0 -p $BASE_RPC_PORT -d $dev_rpc_device -t $dev_threads -c' </dev/null >$dev_remote_dir/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
+      rpc_list+=("${rndis_ip}:${BASE_RPC_PORT}")
       fit_list+=("$dev_fit")
       mem_list+=("${dev_total_mib:-0}")
     else
       local port=$((BASE_RPC_PORT + idx))
       idx=$((idx + 1))
       echo "[cluster] Starting RPC ($dev_rpc_device -t $dev_threads, spin=${dev_spin_ms}ms, mask=$dev_cpumask, fit-target=${dev_fit}MiB) on $dev ($model) -> adb forward 127.0.0.1:$port..."
-      adb -s "$dev" shell "nohup sh -c 'cd $dev_remote_dir && $rpc_env exec ./ggml-rpc-server -H 127.0.0.1 -p 50052 -d $dev_rpc_device -t $dev_threads -c' </dev/null >$dev_remote_dir/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
-      adb -s "$dev" forward "tcp:$port" tcp:50052 >/dev/null
+      adb -s "$dev" shell "nohup sh -c 'cd $dev_remote_dir && $rpc_env exec ./ggml-rpc-server -H 127.0.0.1 -p $BASE_RPC_PORT -d $dev_rpc_device -t $dev_threads -c' </dev/null >$dev_remote_dir/rpc.log 2>&1 &" </dev/null >/dev/null 2>&1
+      adb -s "$dev" forward "tcp:$port" "tcp:$BASE_RPC_PORT" >/dev/null
       rpc_list+=("127.0.0.1:$port")
       fit_list+=("$dev_fit")
       mem_list+=("${dev_total_mib:-0}")
@@ -782,7 +806,7 @@ print("\n".join(out) if out else "  (none)")
   for dev in $(adb devices | awk 'NR>1 && $2=="device" {print $1}'); do
     if timeout 3 adb -s "$dev" shell "echo ok" >/dev/null 2>&1; then
       local ipaddr p
-      ipaddr=$(adb -s "$dev" shell "ip -4 -o addr show rndis0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null | tr -d '\r' || true)
+      ipaddr=$(adb -s "$dev" shell "ip -4 -o addr show 2>/dev/null | awk '\$2 ~ /^(rndis|usb|ncm)[0-9]*\$/ {split(\$4,a,\"/\"); print a[1]; exit}'" 2>/dev/null | tr -d '\r' || true)
       p=$(adb -s "$dev" shell "pgrep -af ggml-rpc-server | grep -v pgrep || echo STOPPED" | tr -d '\r')
       echo "  $dev (rndis0=${ipaddr:-none}): $p"
     else

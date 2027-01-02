@@ -13,7 +13,7 @@ echo "[tune-host] 1/4 Installing /etc/systemd/network/50-android-rndis.network (
 rm -f /etc/systemd/network/10-android-rndis.network
 cat << 'EOF' > /etc/systemd/network/50-android-rndis.network
 [Match]
-Driver=rndis_host cdc_ether
+Driver=rndis_host cdc_ether cdc_ncm
 
 [Link]
 RequiredForOnline=no
